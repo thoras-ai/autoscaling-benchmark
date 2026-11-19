@@ -388,3 +388,17 @@ def test_fingerprint_ignores_last_bit_noise_but_not_a_scenario():
     grown = _wl.Workload("svc", usage.assign(cpu=usage.cpu * 1.001), 1.0, 2e8, None, None, 1)
     assert forecasts.same_usage(forecasts.fingerprint(w), forecasts.fingerprint(noisy))
     assert not forecasts.same_usage(forecasts.fingerprint(w), forecasts.fingerprint(grown))
+
+
+def test_fingerprint_sees_order_and_matches_missing_metrics():
+    forecasts = import_module(f"{_pkg}.forecasts")
+    idx = pd.date_range("2019-05-01", periods=3, freq="1min")
+
+    def fp(cpu, mem):
+        return forecasts.fingerprint(
+            _wl.Workload("s", pd.DataFrame({"cpu": cpu, "memory": mem}, index=idx), 1, 1, None, None, 1)
+        )
+
+    nan = [np.nan] * 3
+    assert not forecasts.same_usage(fp([1.0, 2.0, 4.0], nan), fp([4.0, 2.0, 1.0], nan))
+    assert forecasts.same_usage(fp([1.0, 2.0, 4.0], nan), fp([1.0, 2.0, 4.0], nan))

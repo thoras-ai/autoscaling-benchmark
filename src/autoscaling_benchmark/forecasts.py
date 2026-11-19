@@ -51,20 +51,28 @@ def cache_path(out: Path, name: str, mode: str) -> Path:
 
 def fingerprint(w: Workload) -> str:
     """Identifies the usage a forecast was made from (data and scenario):
-    length, then sum, sum of squares and max per column. Compared with
-    `same_usage`, so last-bit differences between numpy builds still match."""
+    length, then per column the readings present, sum, sum of squares,
+    time-weighted sums (so order counts) and max. Compared with `same_usage`,
+    so last-bit differences between numpy builds still match."""
     x = w.usage.to_numpy(dtype=float)
+    t = np.arange(len(x)) / max(len(x), 1)
     stats = [len(x)]
     for col in x.T:
-        stats += [np.nansum(col), np.nansum(col * col), np.nanmax(col)]
-    return " ".join(repr(float(v)) for v in stats)
+        present = ~np.isnan(col)
+        v = np.where(present, col, 0.0)
+        top = float(v[present].max()) if present.any() else float("nan")
+        stats += [present.sum(), v.sum(), (v * v).sum(), (t * v).sum(), (t * t * v).sum(), top]
+    return " ".join(repr(float(s)) for s in stats)
 
 
 def same_usage(a: str | None, b: str | None, rtol: float = 1e-9) -> bool:
     if a is None or b is None:
         return a == b
-    va, vb = a.split(), b.split()
-    return len(va) == len(vb) and all(math.isclose(float(x), float(y), rel_tol=rtol) for x, y in zip(va, vb))
+    va, vb = [float(x) for x in a.split()], [float(x) for x in b.split()]
+    return len(va) == len(vb) and all(
+        (math.isnan(x) and math.isnan(y)) or math.isclose(x, y, rel_tol=rtol, abs_tol=1e-12)
+        for x, y in zip(va, vb)
+    )
 
 
 def check(out: Path, w: Workload, mode: str, **settings) -> None:
