@@ -68,7 +68,7 @@ def _forecasts(run: Path, trace: str, source: str, scenario: str) -> pd.DataFram
                 continue
             meta = path.with_suffix(".json")
             recorded = json.loads(meta.read_text()) if meta.exists() else {}
-            if recorded.get("usage", fp) != fp:
+            if "usage" in recorded and not forecasts.same_usage(recorded["usage"], fp):
                 raise ValueError(f"{path}: made from other usage than {trace} {scenario}")
             frames.append(
                 pd.read_parquet(path).assign(

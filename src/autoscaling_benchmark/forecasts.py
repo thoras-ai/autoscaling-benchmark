@@ -22,14 +22,15 @@ too short to forecast.
 
 from __future__ import annotations
 
-import hashlib
 import json
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .workloads import Workload
@@ -49,8 +50,29 @@ def cache_path(out: Path, name: str, mode: str) -> Path:
 
 
 def fingerprint(w: Workload) -> str:
-    """Identifies the usage a forecast was made from (data and scenario)."""
-    return hashlib.sha256(w.usage.to_numpy().tobytes()).hexdigest()[:16]
+    """Identifies the usage a forecast was made from (data and scenario):
+    length, then per column the readings present, sum, sum of squares,
+    time-weighted sums (so order counts) and max. Compared with `same_usage`,
+    so last-bit differences between numpy builds still match."""
+    x = w.usage.to_numpy(dtype=float)
+    t = np.arange(len(x)) / max(len(x), 1)
+    stats = [len(x)]
+    for col in x.T:
+        present = ~np.isnan(col)
+        v = np.where(present, col, 0.0)
+        top = float(v[present].max()) if present.any() else float("nan")
+        stats += [present.sum(), v.sum(), (v * v).sum(), (t * v).sum(), (t * t * v).sum(), top]
+    return " ".join(repr(float(s)) for s in stats)
+
+
+def same_usage(a: str | None, b: str | None, rtol: float = 1e-9) -> bool:
+    if a is None or b is None:
+        return a == b
+    va, vb = [float(x) for x in a.split()], [float(x) for x in b.split()]
+    return len(va) == len(vb) and all(
+        (math.isnan(x) and math.isnan(y)) or math.isclose(x, y, rel_tol=rtol, abs_tol=1e-12)
+        for x, y in zip(va, vb)
+    )
 
 
 def check(out: Path, w: Workload, mode: str, **settings) -> None:
@@ -60,7 +82,11 @@ def check(out: Path, w: Workload, mode: str, **settings) -> None:
         return
     recorded = json.loads(meta.read_text())
     want = {"usage": fingerprint(w), **settings}
-    diff = {k: (recorded.get(k), v) for k, v in want.items() if recorded.get(k) != v}
+    diff = {
+        k: (recorded.get(k), v)
+        for k, v in want.items()
+        if not (same_usage(recorded.get(k), v) if k == "usage" else recorded.get(k) == v)
+    }
     if diff:
         raise ValueError(
             f"{w.name} ({mode}): stored forecasts differ from this run {diff}; use another --out"
