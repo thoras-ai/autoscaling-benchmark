@@ -74,6 +74,8 @@ def cached(out: Path, name: str, mode: str) -> dict | None:
     if not path.exists():
         return None
     df = pd.read_parquet(path)
+    if "actual" not in df:  # shipped without usage; see fill_actual
+        df["actual"] = float("nan")
     return {
         m: Forecast(g[list(COLUMNS)].reset_index(drop=True)) if len(g) else None
         for m in METRICS
@@ -101,7 +103,7 @@ def unpack(file: Path, out: Path) -> int:
     for (name, mode), g in df.groupby(["workload", "mode"], sort=False):
         path = cache_path(out, name, mode)
         path.parent.mkdir(parents=True, exist_ok=True)
-        g[["metric", *COLUMNS]].to_parquet(path, index=False)
+        g[["metric", *[c for c in COLUMNS if c in g]]].to_parquet(path, index=False)
         first = g.iloc[0]
         settings = {k: first[k] for k in ("schedule", "horizon_min", "every_min") if pd.notna(first.get(k))}
         settings = {k: (int(v) if k != "schedule" else v) for k, v in settings.items()}
@@ -139,6 +141,24 @@ def compute(
         result[m] = None if pred is None else Forecast(pred.reset_index(drop=True))
     write(out, w, mode, result, **settings)
     return result
+
+
+def fill_actual(pred: pd.DataFrame, series: pd.DataFrame, horizon_min: int = 15) -> pd.DataFrame:
+    """Recompute `actual` from the series the forecasts were made from: the
+    peak from each forecast's row up to the next forecast's row, and over
+    `horizon_min` rows after the last one."""
+    target = series["target"].to_numpy()
+    pos = series.index.get_indexer(pd.DatetimeIndex(pred["timestamp"]))
+    if (pos < 0).any():
+        raise ValueError("forecast timestamps missing from the series")
+    ends = list(pos[1:]) + [min(pos[-1] + horizon_min, len(target))] if len(pos) else []
+    actual = [float(target[a:b].max()) for a, b in zip(pos, ends)]
+    return pred.assign(actual=actual)
+
+
+def settings(out: Path, name: str, mode: str) -> dict:
+    meta = cache_path(out, name, mode).with_suffix(".json")
+    return json.loads(meta.read_text()) if meta.exists() else {}
 
 
 def complete(fc: dict | None) -> bool:

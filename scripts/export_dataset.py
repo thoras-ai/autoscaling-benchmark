@@ -6,8 +6,9 @@ Build the Hugging Face dataset folder from extracts and `compare` runs.
         --runs results/alibaba-* results/google-*
 
 A trace given as NAME=DIR ships its per-minute usage; NAME=DIR:ids ships only
-the workload table (selected services, requests, limits), for traces whose
-terms don't allow redistributing the usage. Each run directory must hold
+the workload table (selected services, requests, limits) and forecasts
+without their `actual` column, for traces whose terms don't allow
+redistributing usage. Each run directory must hold
 compare.json, compare.csv and forecasts/; its trace is the --trace whose
 directory name matches compare.json's source.
 
@@ -223,6 +224,8 @@ def main() -> None:
         trace = by_dir[Path(cfg["source"]).name]
         source, scenario = traces[trace][0], cfg["scenario"]
         fc = _forecasts(run, trace, source, scenario)
+        if not traces[trace][1]:  # `actual` is derived usage; compare recomputes it from the trace
+            fc = fc.drop(columns="actual")
         res = pd.read_csv(run / "compare.csv").assign(
             trace=trace,
             scenario=scenario,

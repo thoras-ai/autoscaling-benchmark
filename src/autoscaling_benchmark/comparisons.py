@@ -112,7 +112,10 @@ def _forecasts(w: Workload, out: Path, mode: str, required: bool = True) -> dict
     if forecasts.complete(fc):
         forecasts.check(out, w, mode)
         lag = pd.Timedelta(minutes=w.resolution_min)
+        horizon = forecasts.settings(out, w.name, mode).get("horizon_min", 15)
         for m in forecasts.METRICS:
+            if fc[m].predictions["actual"].isna().all():
+                fc[m].predictions = forecasts.fill_actual(fc[m].predictions, w.series(m), horizon)
             fc[m].predictions = fc[m].predictions.assign(
                 timestamp=pd.DatetimeIndex(fc[m].predictions["timestamp"]) + lag
             )

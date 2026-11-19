@@ -366,3 +366,12 @@ def test_dataset_files_load_and_unpack_like_the_originals(tmp_path):
     got = forecasts.cached(tmp_path / "b", "svc", "balanced")
     for m in forecasts.METRICS:
         pd.testing.assert_frame_equal(got[m].predictions, made[m].predictions, check_dtype=False)
+
+
+def test_fill_actual_takes_the_peak_until_the_next_forecast():
+    forecasts = import_module(f"{_pkg}.forecasts")
+    idx = pd.date_range("2019-05-01", periods=40, freq="1min")
+    series = pd.DataFrame({"target": np.arange(40.0)[::-1]}, index=idx)
+    pred = pd.DataFrame({"timestamp": idx[[0, 15, 30]], "prediction": 1.0, "buffered": 1.1})
+    got = forecasts.fill_actual(pred, series, horizon_min=15)
+    assert got.actual.tolist() == [39.0, 24.0, 9.0]
