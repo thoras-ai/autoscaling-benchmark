@@ -1,0 +1,212 @@
+# Autoscaling benchmark
+
+Replays recorded per-pod usage from public cluster traces through Thoras and
+the Kubernetes and cloud autoscaling options, minute by minute, and scores
+each on CPU throttling, OOM kills and cost, on AWS and GCP prices.
+
+Built by [Thoras](https://thoras.ai). Thoras's forecasting models are not in
+this repository: the Thoras policies replay stored forecasts, published with
+the dataset. Every other policy runs from the code here.
+
+## Run
+
+```bash
+uv sync
+B="uv run python -m autoscaling_benchmark"
+
+# 1. data: extract the selected services from a trace
+$B extract-alibaba     --trace-dir ~/alibaba-trace-v2018 --out data/alibaba-2018 --apps 40
+$B extract-google-2019 --trace-dir traces/google-2019 --out data/google-2019   # see traces/google-2019
+
+# 2. Thoras forecasts: copy DATASET/forecasts/<scenario>/ to DIR/forecasts/
+
+# 3. score every option
+$B compare    --data data/alibaba-2018 --out DIR --scenario growth --tune-days 3
+$B compare    --data data/google-2019 --out DIR --scenario spikes --tune-days 14 --observe-days 14
+$B cost-curve --data SOURCE --out DIR
+$B matched    --data SOURCE --out DIR
+
+# baselines only, no forecasts needed
+$B compare --data SOURCE --out DIR --scenario growth --tune-days 3 --baselines-only
+```
+
+Use a separate `--out` per scenario. Each command writes `DIR/<command>.csv`
+(one row per workload, cloud and policy), `DIR/<command>.md` (summary),
+`DIR/<command>_skipped.csv` and `DIR/<command>.json` (its settings).
+
+Tests: `uv run pytest`.
+
+### Forecasts
+
+`DIR/forecasts/<workload>.<mode>.parquet` holds one row per forecast and
+metric (`metric`, `timestamp`, `prediction`, `buffered`, `actual`); the JSON
+beside it records the usage and settings it was made from, and the
+comparisons refuse forecasts made from other usage. To score your own
+forecaster, write files in this format, or pass a function to `forecast`:
+
+```bash
+$B forecast --data SOURCE --out DIR --scenario growth --forecaster mypkg.mod:forecast
+```
+
+It is called as `forecast(series, metric, mode, schedule=, horizon_min=,
+every_min=)` per workload and metric, with `series` a 1-minute DataFrame with
+a `target` column, and returns the columns above except `metric`.
+
+Forecasts come in two modes, `balanced` and `assurance_optimized`. The
+dataset card states the schedule the published ones were made with.
+
+### Layout
+
+| Module | Role |
+|---|---|
+| `__main__.py` | Command line |
+| `workloads.py` | `Workload` and loading an extract |
+| `alibaba.py` | Extracting the Alibaba 2018, Alibaba 2022 and Google 2019 data into one format |
+| `scenarios.py` | Load scenarios applied to every policy |
+| `forecasts.py` | Stored Thoras forecasts |
+| `policies.py` | Thoras and the baselines as per-minute allocations |
+| `tuning.py` | Per-workload Thoras tuning from an observation window |
+| `scoring.py` | Scores, prices and summaries |
+| `comparisons.py` | `compare`, `cost-curve` and `matched` |
+
+## Data
+
+| Source | Length | Resolution | Requests and limits |
+|---|---|---|---|
+| Alibaba cluster-trace-v2018 | 8 days | ~30 s readings on a 1-minute grid | from the trace |
+| Alibaba cluster-trace-microservices-v2022 | 13 days | 1 minute | none: 1 core and 4 GiB per pod assumed |
+| Google cluster data 2019, cell a | 31 days | 5-minute windows, per-instance peak | requests from the trace, normalized to the largest machine (100 cores, 512 GiB assumed); no limits in the trace, so limits are set equal to requests |
+
+Services are a seeded random sample of those with at least 4 replicas running
+for the whole trace (Google: production tier, priority 120-359). Usage is
+the mean across a service's pods. Google's 2019 data is pulled from BigQuery
+with the queries in `traces/google-2019/`.
+
+## Scenarios (`--scenario`)
+
+Every scenario starts from `sized`: CPU load scaled so the busiest minute of
+days 0-3 uses 70% of the request. Then, identically for every policy:
+
+| Scenario | Change to CPU load |
+|---|---|
+| `sized` | none |
+| `growth` | linear rise from day 3 to 1.5x |
+| `seasonal` | daily busy period (09:00-17:00), up to 1.6x |
+| `spikes` | 30-minute 2x spike at 14:00 every day |
+| `random-spikes` | three 30-minute 2x spikes a day at random times |
+
+Memory is left as recorded.
+
+## Policies
+
+Each policy is scored on both clouds except the managed options.
+
+A reading at minute t covers [t, t + resolution) (1 minute, 5 for Google), so
+a Thoras forecast made from it applies from t + resolution.
+
+| Policy | What it does |
+|---|---|
+| `thoras` | Forecasts applied as per-pod requests, default settings: no scaling thresholds, OOM remediation off, memory limit lowered with the request. |
+| `thoras_tuned` | See below. |
+| `requests_as_set` | The requests teams set: vanilla EKS, EKS Auto Mode without resource optimization, GKE Standard. |
+| `native_vpa` | Upstream VPA recommender and updater defaults, `updateMode: Auto`. |
+| `hpa_cpu` | HPA on CPU at 70% utilization, minReplicas 1. |
+| `eks_resource_optimization` | AWS only. EKS Auto Mode resource optimization, Balanced profile. |
+| `gke_autopilot` | GCP only. Requests as set, raised to Autopilot's minimums and CPU:memory ratio, at Autopilot pod prices. |
+
+### Thoras as the operator runs it
+
+- A forecast is applied when it is higher than the request by more than the
+  AST's `scale_up` percent, or lower by more than `scale_down` (default 0).
+- With a memory limit, lowering it restarts the pods
+  (`AllowRestartOnMemoryLimitDecrease`); lowering only the request does not.
+- OOM remediation (opt-in): after a kill, memory goes to 1.2x for the
+  stabilization window (max(forecast interval, 4h)); a further kill after
+  2 minutes compounds it.
+
+### Tuned Thoras (`--tune-days N`)
+
+Observation mode until day N (requests as set), then per-service settings
+chosen from the observed days only. Every policy is scored on the days after
+N. `--observe-days` limits tuning to that many days before the cutoff.
+
+| `--tuning` | Rule |
+|---|---|
+| `replay` (default) | Replay each candidate (balanced x buffer 0-100%, assurance_optimized x buffer 0-50%, historical p90/p95/p99) against the observed minutes; take the cheapest whose CPU and memory requests stay above usage in all but 0.5% of them. The memory limit stays as the deployment set it and OOM remediation is on, as in customer configurations. |
+| `playbook` | The customer configuration as written: 20% minimum buffer, 4h forecasts every hour (forecast with `--horizon-min 240 --every-min 60`), scale up over 10%, scale down over 30%. |
+| `coverage` | >= 95% peak coverage, then lowest overshoot. |
+
+### EKS resource optimization model
+
+From the AWS docs: CPU request 1.15x the 95th percentile of per-minute CPU,
+memory 1.43x the 95th percentile of per-minute peak memory; bounded by half
+the declared request and twice the declared limit; first recommendation after
+~12h; resized in place; a memory decrease is held while the new limit would
+be under 1.1x recent use; memory raised after an OOM kill. Not documented and
+assumed: a 7-day window and a 15-minute resize interval.
+
+### VPA model
+
+- CPU: per-minute usage samples weighted by the request, 24h half-life.
+  Target P90, lower bound P50, upper bound P95.
+- Memory: peak per 24h window, 24h half-life. Same percentiles.
+- 15% safety margin, minimums 25m CPU and 250Mi memory.
+- Bounds widen with little history: upper x (1 + 1/days), lower x (1 + 0.001/days)^-2.
+- The updater checks every minute and evicts when the running request is
+  outside [lower, upper], or when the pod is over 12h old and its requests
+  differ from the target by a summed relative change of 10% or more. The new
+  pod gets the target.
+- An OOM records max(1.2x usage, usage + 100Mi) as a memory sample.
+
+### HPA model
+
+- Demand is per-pod usage x observed replicas.
+- Metrics lag 1 minute, new pods serve 1 minute after scale-up, scale-down
+  uses the 5-minute stabilization window, 10% tolerance.
+- Memory per pod is assumed not to change with the replica count.
+
+## Scores and prices
+
+Limits keep the workload's limit:request ratio unless a policy sets the
+limit itself.
+
+| Score | Meaning |
+|---|---|
+| CPU throttled | Share of minutes with CPU above the limit. |
+| OOM kills | Episodes of memory above the limit. |
+| Restarts | OOM kills plus evictions (VPA evictions, Thoras memory limit decreases). |
+| CPU / memory above request | Share of minutes above the request. |
+| Cost per year | Mean (CPU request x rate + memory request x rate) x replicas. |
+
+| Prices | CPU per core-hour | Memory per GiB-hour |
+|---|---|---|
+| AWS: EC2 m5.xlarge on-demand, us-east-1 ($0.192/h for 4 vCPU, 16 GiB, split in N2's CPU:memory price ratio) | $0.031247 | $0.004188 |
+| GCP: Compute Engine N2 on-demand, us-central1 | $0.031611 | $0.004237 |
+| GKE Autopilot general-purpose pods, us-central1 | $0.0445 | $0.0049225 |
+
+## Equal-cost and equal-size comparisons
+
+- `cost-curve`: Thoras at uniform buffers 0-300%, with and without VPA's
+  minimum requests, against the fixed baselines.
+- `matched`: Thoras scaled per workload and resource to a baseline's average
+  cores and GiB, next to `flat_cut` (one fixed request at that size).
+
+## Limits of this version
+
+- Usage is the mean across a workload's pods, so one hot pod is invisible.
+- Only Thoras is tuned per workload; the other options run at their defaults.
+- Tuned Thoras keeps the deployment's memory limit, so a low memory forecast
+  shows as memory above request rather than an OOM kill; VPA's and EKS's limits
+  follow their requests.
+- Node-level effects (bin-packing, consolidation, Auto Mode's management fee)
+  are not modeled. Cost is pod requests only, so EKS and GKE Standard assume
+  fully packed nodes while Autopilot's pod prices include node overhead.
+- In the Alibaba 2018 trace memory usage never exceeds the container size,
+  and recorded CPU never exceeds the original request for most services.
+- Workloads with no requests set are skipped.
+- HPA is applied to every workload, including singletons that would not run one.
+
+## License
+
+Code: Apache-2.0. The traces keep their own terms: Google cluster data 2019
+is CC-BY 4.0; see Alibaba's clusterdata repository for its traces.

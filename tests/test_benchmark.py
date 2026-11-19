@@ -1,0 +1,318 @@
+"""Unit tests: uv run --with pytest python -m pytest experiments/10_reliability_benchmark"""
+
+import json
+from importlib import import_module
+
+import numpy as np
+import pandas as pd
+import pytest
+
+# the package name starts with a digit, so `from` can't import it
+_pkg = "autoscaling_benchmark"
+alibaba = import_module(f"{_pkg}.alibaba")
+P = import_module(f"{_pkg}.policies")
+tuning = import_module(f"{_pkg}.tuning")
+_scale_to_mean = import_module(f"{_pkg}.comparisons")._scale_to_mean
+_scoring = import_module(f"{_pkg}.scoring")
+EC2, score = _scoring.EC2, _scoring.score
+
+MIB = P.MIB
+N = 3 * 1440
+
+
+def _usage(cpu, mem):
+    return np.full(N, cpu, float), np.full(N, mem, float)
+
+
+# --- scoring ---------------------------------------------------------------
+
+
+def test_score_counts_minutes_above_request_and_oom_episodes():
+    cpu, mem = _usage(0.5, 500 * MIB)
+    cpu[:60] = 2.0  # one hour above a 1-core request
+    mem[100:110] = 2000 * MIB  # two separate episodes above a 1 GiB limit
+    mem[200:205] = 2000 * MIB
+    a = P.requests_as_set(N, 1.0, 1024 * MIB, np.ones(N))
+    s = score(a, cpu, mem, cpu_limit_ratio=None, mem_limit_ratio=1.0)
+    assert s.cpu_above_request_pct == pytest.approx(60 / N)
+    assert s.cpu_throttled_pct == 0  # no CPU limit set
+    assert s.oom_kills == 2 and s.oom_minutes == 15
+    assert s.restarts == 2
+
+
+def test_score_cost_is_requests_times_price_times_replicas():
+    cpu, mem = _usage(0.1, 100 * MIB)
+    a = P.requests_as_set(N, 2.0, 1024**3, np.full(N, 3.0))
+    s = score(a, cpu, mem, None, None, EC2)
+    assert s.cost_per_year == pytest.approx((2 * EC2.cpu + 1 * EC2.memory) * 3 * 8760)
+
+
+def test_ec2_prices_recover_the_m5_xlarge_hourly_price():
+    assert 4 * EC2.cpu + 16 * EC2.memory == pytest.approx(0.192)  # 4 vCPU, 16 GiB, us-east-1
+
+
+# --- baselines -------------------------------------------------------------
+
+
+def test_autopilot_raises_to_minimums_and_ratio():
+    cpu, mem = P.autopilot_adjust(0.01, 10 * MIB)
+    assert cpu == P.AUTOPILOT_MIN_CPU
+    assert mem / 1024**3 >= cpu * P.AUTOPILOT_MIN_GIB_PER_CPU
+
+
+def test_vpa_shrinks_an_oversized_pod_and_then_holds():
+    cpu, mem = _usage(0.2, 400 * MIB)
+    a = P.native_vpa(cpu, mem, 4.0, 8 * 1024 * MIB, np.ones(N))
+    assert a.evictions, "an 20x oversized request should be evicted"
+    assert a.cpu[-1] == pytest.approx(0.2 * 1.15, rel=0.1)  # P90 + 15% margin
+    assert len(a.evictions) <= 3  # settles instead of churning on flat load
+
+
+def test_vpa_bumps_memory_after_oom():
+    cpu, mem = _usage(0.2, 400 * MIB)
+    mem[2000:] = 900 * MIB  # grows past the recommendation
+    a = P.native_vpa(cpu, mem, 0.25, 512 * MIB, np.ones(N))
+    assert a.memory[-1] > 900 * MIB
+
+
+def test_hpa_scales_up_with_demand_and_down_after_stabilization():
+    cpu = np.full(N, 0.7)  # per pod at 2 replicas, request 1 core: at target
+    cpu[1000:1100] = 1.4  # demand doubles
+    a = P.hpa_cpu(cpu, 1.0, 512 * MIB, np.full(N, 2.0))
+    assert a.replicas[999] == 2
+    assert a.replicas[1050] == 4
+    assert a.replicas[1100 + P.HPA_SCALE_DOWN_STABILIZATION_MIN + 2] == 2
+
+
+# --- Thoras ----------------------------------------------------------------
+
+
+def test_thoras_holds_each_forecast_until_the_next():
+    idx = pd.date_range("2024-01-01", periods=60, freq="1min")
+    pred = pd.DataFrame({"timestamp": idx[[15, 30]], "buffered": [0.5, 0.8]})
+    a = P.thoras_from_predictions(idx, pred, pred.assign(buffered=[1.0, 2.0]), 4.0, 8.0, np.ones(60))
+    assert (a.cpu[:15] == 4.0).all()  # requests as set before the first forecast
+    assert (a.cpu[15:30] == 0.5).all() and (a.cpu[30:] == 0.8).all()
+    assert a.resizes == [15, 30]
+
+
+def test_scale_to_mean_matches_target_and_keeps_the_head():
+    s = np.concatenate([np.full(10, 4.0), np.linspace(1, 2, 90)])
+    out = _scale_to_mean(s, 10, 1.0)
+    assert out.mean() == pytest.approx(1.0)
+    assert (out[:10] == 4.0).all()
+
+
+def test_tuning_picks_cheapest_candidate_that_meets_coverage():
+    ts = pd.date_range("2024-01-01", periods=100, freq="15min")
+    actual = np.ones(100)
+    cands = [
+        tuning.Candidate(
+            "tight", pd.DataFrame({"timestamp": ts, "actual": actual, "buffered": actual * 0.9})
+        ),
+        tuning.Candidate(
+            "enough", pd.DataFrame({"timestamp": ts, "actual": actual, "buffered": actual * 1.1})
+        ),
+        tuning.Candidate(
+            "loose", pd.DataFrame({"timestamp": ts, "actual": actual, "buffered": actual * 2.0})
+        ),
+    ]
+    chosen, _ = tuning.select(cands, ts[50])
+    assert chosen.label == "enough"
+
+
+# --- Alibaba loader --------------------------------------------------------
+
+
+def test_alibaba_load_averages_pods_on_a_minute_grid(tmp_path):
+    sel = {
+        "slot_min": 1,
+        "apps": {
+            "app_1": [{"id": f"c_{i}", "cpu_request": 400, "cpu_limit": 400, "mem_size": 1.0} for i in (1, 2)]
+        },
+    }
+    (tmp_path / "selection.json").write_text(json.dumps(sel))
+    # c_1 at 10% then 50% of 4 cores; c_2 flat at 30%. Two readings in one minute keep the max.
+    (tmp_path / "app_1.csv").write_text(
+        "c_1,0,10,50\nc_1,30,20,50\nc_1,120,50,50\nc_2,0,30,40\nc_2,120,30,40\n"
+    )
+    assert alibaba.is_extract(str(tmp_path))
+    df, ctx = alibaba.load(str(tmp_path), "app_1")
+    assert ctx["cpu_request"] == 4.0 and ctx["replicas"] == 2
+    assert df.cpu.iloc[0] == pytest.approx((0.8 + 1.2) / 2)  # max(10%,20%) of 4 = 0.8; 30% = 1.2
+    assert df.cpu.iloc[1] == pytest.approx((0.8 + 1.2) / 2)  # empty minute carries forward
+    assert df.cpu.iloc[2] == pytest.approx((2.0 + 1.2) / 2)
+
+
+# --- scenarios -------------------------------------------------------------
+
+_scen = import_module(f"{_pkg}.scenarios")
+_wl = import_module(f"{_pkg}.workloads")
+
+
+def _workload(days=8):
+    idx = pd.date_range("2018-01-01", periods=days * 1440, freq="1min")
+    rng = np.random.default_rng(1)
+    usage = pd.DataFrame(
+        {"cpu": 0.5 + 0.1 * rng.random(len(idx)), "memory": np.full(len(idx), 1e9)}, index=idx
+    )
+    return _wl.Workload("w", usage, 4.0, 2e9, 4.0, 2e9, 2.0)
+
+
+def test_sized_puts_the_first_days_peak_at_70_percent_of_request():
+    s = _scen.sized(_workload())
+    assert np.nanmax(s.cpu[: 3 * 1440]) == pytest.approx(0.7 * 4.0)
+    assert (s.memory == 1e9).all()  # memory untouched
+
+
+def test_growth_starts_after_sizing_window_and_reaches_target():
+    base, g = _scen.sized(_workload()), _scen.growth(_workload())
+    assert np.allclose(g.cpu[: 3 * 1440], base.cpu[: 3 * 1440])
+    assert g.cpu[-1] / base.cpu[-1] == pytest.approx(_scen.GROWTH_TO, rel=1e-3)
+
+
+def test_spikes_recur_daily_at_the_same_minute():
+    base, sp = _scen.sized(_workload()), _scen.spikes(_workload())
+    ratio = sp.cpu / base.cpu
+    at = _scen.SPIKE_AT_H * 60 + 15
+    assert all(ratio[d * 1440 + at] == pytest.approx(_scen.SPIKE_X) for d in range(8))
+    assert ratio[_scen.SPIKE_AT_H * 60 - 10] == 1.0
+
+
+def test_seasonal_only_lifts_the_busy_hours():
+    base, se = _scen.sized(_workload()), _scen.seasonal(_workload())
+    ratio = se.cpu / base.cpu
+    mid = (_scen.SEASON_START_H + _scen.SEASON_HOURS / 2) * 60
+    assert ratio[int(mid)] == pytest.approx(_scen.SEASON_PEAK)
+    assert ratio[2 * 60] == 1.0
+
+
+# --- stored forecasts ------------------------------------------------------
+
+
+def fake_forecaster(series, metric, mode, schedule, horizon_min, every_min):
+    ts = series.index[::every_min]
+    pred = series.target.loc[ts].to_numpy()
+    return pd.DataFrame({"timestamp": ts, "prediction": pred, "buffered": pred * 1.1, "actual": pred})
+
+
+def test_forecasts_round_trip_and_refuse_other_usage(tmp_path):
+    forecasts = import_module(f"{_pkg}.forecasts")
+    w = _wl.Workload(
+        name="svc/a",
+        usage=pd.DataFrame(
+            {"cpu": np.linspace(0.1, 0.5, 600), "memory": np.full(600, 1e8)},
+            index=pd.date_range("2019-05-01", periods=600, freq="1min"),
+        ),
+        cpu_request=1.0,
+        memory_request=2e8,
+        cpu_limit=None,
+        memory_limit=None,
+        replicas=2,
+    )
+    made = forecasts.compute(w, tmp_path, "balanced", f"{__name__}:fake_forecaster", "quick")
+    back = forecasts.cached(tmp_path, w.name, "balanced")
+    for m in forecasts.METRICS:
+        pd.testing.assert_frame_equal(back[m].predictions, made[m].predictions, check_dtype=False)
+    assert forecasts.complete(back)
+    other = _wl.Workload(**{**w.__dict__, "usage": w.usage * 2})
+    with pytest.raises(ValueError, match="differ"):
+        forecasts.check(tmp_path, other, "balanced")
+
+
+def test_eks_resource_optimization_sizes_to_p95_after_warmup_within_bounds():
+    cpu, mem = _usage(0.2, 400 * MIB)
+    a = P.eks_resource_optimization(cpu, mem, 1.0, 1024 * MIB, 1.0, 1024 * MIB, np.ones(N))
+    assert a.cpu[P.EKS_RO_WARMUP_MIN - 1] == 1.0  # template until ~12h of history
+    assert a.cpu[-1] == pytest.approx(0.5)  # 1.15 x 0.2 = 0.23, held at the floor: half the request
+    assert a.memory[-1] == pytest.approx(1.43 * 400 * MIB)
+    assert not a.evictions  # resized in place
+
+
+def test_eks_resource_optimization_raises_memory_after_oom():
+    cpu, mem = _usage(0.2, 400 * MIB)
+    mem[3000:] = 800 * MIB  # above the applied 572 MiB limit
+    a = P.eks_resource_optimization(cpu, mem, 1.0, 1024 * MIB, 1.0, 1024 * MIB, np.ones(N))
+    assert a.memory[3001] >= 1.43 * 800 * MIB - 1
+    s = score(a, cpu, mem, cpu_limit_ratio=1.0, mem_limit_ratio=1.0)
+    assert s.oom_kills == 1  # the kill lands before the raise
+
+
+def test_vpa_updates_a_long_lived_pod_whose_target_moved():
+    cpu, mem = _usage(0.2, 400 * MIB)
+    cpu[N // 2 :: 5] = 0.4  # a busy minute in five: moves the P90 target, not the P50 lower bound
+    a = P.native_vpa(cpu, mem, 0.25, 512 * MIB, np.ones(N))
+    late = [t for t in a.evictions if t > N // 2]
+    assert late and a.cpu[-1] > 0.3
+
+
+def test_thoras_oom_remediation_raises_memory_and_holds_it():
+    idx = pd.date_range("2024-01-01", periods=600, freq="1min")
+    pred = pd.DataFrame({"timestamp": idx[[0]], "buffered": [1.0]})
+    mem_pred = pd.DataFrame({"timestamp": idx[[0, 300]], "buffered": [100.0, 90.0]})
+    a = P.thoras_from_predictions(idx, pred, mem_pred, 1.0, 100.0, np.ones(600))
+    usage = np.full(600, 95.0)
+    usage[100] = 105.0  # one kill at minute 100
+    a = P.thoras_oom_remediation(a, usage, 1.0)
+    assert a.memory[100] == 100.0 and a.memory[101] == pytest.approx(120.0)
+    assert a.memory[300] == pytest.approx(120.0)  # overrides the lower forecast inside the window
+    assert a.memory[101 + P.THORAS_OOM_WINDOW_MIN] == 90.0  # back to forecasts after 4h
+
+
+def test_replay_tuning_picks_cheapest_candidate_meeting_targets():
+    idx = pd.date_range("2024-01-01", periods=4 * 1440, freq="1min")
+    usage = pd.Series(1.0, index=idx)
+    usage.iloc[::100] = 1.5  # 1% of minutes spike
+    ts = idx[::15]
+
+    def cand(label, level):
+        return tuning.Candidate(label, pd.DataFrame({"timestamp": ts, "buffered": level, "actual": 1.0}))
+
+    cands = [cand("low", 1.2), cand("mid", 1.6), cand("high", 3.0)]
+    chosen = tuning.select_replay(cands, usage, idx[3 * 1440])
+    assert chosen.label == "mid"  # low misses 1% of minutes, above the 0.5% target
+    after = tuning.tuned_predictions(None, chosen, idx[3 * 1440])
+    assert pd.DatetimeIndex(after.timestamp).min() >= idx[3 * 1440]  # observation mode before the cutoff
+
+
+def test_scale_down_threshold_skips_small_decreases_and_memory_drops_restart():
+    idx = pd.date_range("2024-01-01", periods=60, freq="1min")
+    ts = idx[[0, 15, 30, 45]]
+    cpu = pd.DataFrame({"timestamp": ts, "buffered": [1.0, 1.0, 1.0, 1.0]})
+    mem = pd.DataFrame({"timestamp": ts, "buffered": [100.0, 95.0, 70.0, 80.0]})
+    a = P.thoras_from_predictions(idx, cpu, mem, 1.0, 100.0, np.ones(60), memory_scale_down=0.1)
+    assert a.memory[15] == 100.0  # 5% lower: under the 10% threshold, not applied
+    assert a.memory[30] == 70.0 and a.memory[45] == 80.0  # 30% lower applies; increases always apply
+    a = P.thoras_memory_restarts(a, memory_limit_set=True)
+    assert a.evictions == [30]  # one decrease, one restart
+    assert (
+        P.thoras_memory_restarts(
+            P.thoras_from_predictions(idx, cpu, mem, 1.0, 100.0, np.ones(60)), memory_limit_set=False
+        ).evictions
+        == []
+    )
+
+
+def test_kept_memory_limit_turns_a_low_request_into_no_kill():
+    idx = pd.date_range("2024-01-01", periods=60, freq="1min")
+    pred = pd.DataFrame({"timestamp": idx[[0]], "buffered": [50.0]})
+    a = P.thoras_from_predictions(idx, pred, pred, 1.0, 100.0, np.ones(60))
+    usage = np.full(60, 80.0)  # above the 50 request, under the deployment's 100 limit
+    assert score(a, usage, usage, None, 1.0).oom_kills == 1  # limit lowered with the request
+    a.memory_limit = np.full(60, 100.0)
+    s = score(a, usage, usage, None, 1.0)
+    assert s.oom_kills == 0 and s.mem_above_request_pct == 1.0
+
+
+def test_scale_up_threshold_skips_small_increases():
+    idx = pd.date_range("2024-01-01", periods=45, freq="1min")
+    mem = pd.DataFrame({"timestamp": idx[[0, 15, 30]], "buffered": [100.0, 105.0, 120.0]})
+    a = P.thoras_from_predictions(idx, mem, mem, 1.0, 100.0, np.ones(45), memory_scale_up=0.1)
+    assert a.memory[15] == 100.0 and a.memory[30] == 120.0
+
+
+def test_slice_keeps_a_kept_memory_limit():
+    _c = import_module(f"{_pkg}.comparisons")
+    a = P.requests_as_set(10, 1.0, 50.0, np.ones(10))
+    a.memory_limit = np.full(10, 100.0)
+    assert (_c._slice(a, 4).memory_limit == 100.0).all()
