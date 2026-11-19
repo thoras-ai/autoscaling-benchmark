@@ -16,6 +16,7 @@ Writes:
     usage/<trace>.parquet               per-pod usage per minute (unless :ids)
     forecasts/<trace>/<scenario>.parquet  stored Thoras forecasts
     results/<trace>/<scenario>.parquet  compare scores, one row per workload, cloud and policy
+    README.md                           the card, from --card with its placeholders filled
 """
 
 from __future__ import annotations
@@ -85,11 +86,120 @@ def _forecasts(run: Path, trace: str, source: str, scenario: str) -> pd.DataFram
     return df[lead + [c for c in df.columns if c not in lead]]
 
 
+TRACES = {
+    "alibaba-2018": (
+        "Alibaba 2018",
+        "[Alibaba cluster-trace-v2018](https://github.com/alibaba/clusterdata/tree/master/cluster-trace-v2018)",
+        "`extract-alibaba --trace-dir <trace> --apps 40`",
+    ),
+    "google-2019": (
+        "Google 2019",
+        "[Google cluster data 2019, cell a](https://github.com/google/cluster-data), CC-BY 4.0",
+        "the queries in the repository's `traces/google-2019/`",
+    ),
+}
+SCENARIOS = {
+    "sized": "Stable",
+    "growth": "Growth",
+    "seasonal": "Busy hours",
+    "spikes": "Daily spike",
+    "random-spikes": "Random spikes",
+}
+MANAGED = {"aws": "eks_resource_optimization", "gcp": "gke_autopilot"}
+MANAGED_NAME = {"aws": "EKS resource optimization", "gcp": "GKE Autopilot"}
+
+
+def _split(scenario: str) -> str:
+    return scenario.replace("-", "_")
+
+
+def _configs(out: Path) -> str:
+    lines = []
+    for kind in ("results", "forecasts"):
+        for d in sorted((out / kind).iterdir()):
+            lines.append(f"  - config_name: {kind}_{d.name.replace('-', '_')}")
+            if kind == "results" and not any("default: true" in x for x in lines):
+                lines.append("    default: true")
+            lines.append("    data_files:")
+            for f in sorted(d.glob("*.parquet"), key=lambda f: list(SCENARIOS).index(f.stem)):
+                lines += [f"      - split: {_split(f.stem)}", f"        path: {kind}/{d.name}/{f.name}"]
+    for kind in ("workloads", "usage"):
+        if (out / kind).exists():
+            lines += [f"  - config_name: {kind}", "    data_files:"]
+            for f in sorted((out / kind).glob("*.parquet")):
+                lines += [f"      - split: {f.stem.replace('-', '_')}", f"        path: {kind}/{f.name}"]
+    return "\n".join(lines)
+
+
+def _pct(x: float) -> str:
+    return f"{x * 100:.2f}%"
+
+
+def _day(d: float) -> str:
+    return f"{round(d):g}" if abs(d - round(d)) < 1 / 24 else f"{d:.1f}"
+
+
+def _results(out: Path) -> str:
+    text = []
+    for d in sorted((out / "results").iterdir()):
+        frames = [pd.read_parquet(f) for f in d.glob("*.parquet")]
+        df = pd.concat(frames, ignore_index=True)
+        start = df.tune_days.iloc[0] or 0
+        end = start + df.days.iloc[0]
+        text.append(
+            f"### {TRACES[d.name][0]}: {df.workload.nunique()} services, scored days {_day(start)} to {_day(end)}\n"
+        )
+        text.append(
+            "| Scenario | Cloud | Cloud's own option | CPU throttled, Thoras | CPU throttled, cloud's own "
+            "| OOM kills, Thoras | OOM kills, cloud's own | Saved, Thoras | Saved, cloud's own |"
+        )
+        text.append("|---|---|---|---|---|---|---|---|---|")
+        for scenario in SCENARIOS:
+            for cloud in ("aws", "gcp"):
+                g = df[(df.scenario == scenario) & (df.cloud == cloud)]
+                if g.empty:
+                    continue
+                base = g[g.policy == "requests_as_set"].cost_per_year.sum()
+                t, m = g[g.policy == "thoras_tuned"], g[g.policy == MANAGED[cloud]]
+                text.append(
+                    f"| {SCENARIOS[scenario]} | {cloud.upper()} | {MANAGED_NAME[cloud]} "
+                    f"| {_pct(t.cpu_throttled_pct.mean())} | {_pct(m.cpu_throttled_pct.mean())} "
+                    f"| {int(t.oom_kills.sum())} | {int(m.oom_kills.sum())} "
+                    f"| {1 - t.cost_per_year.sum() / base:.0%} | {1 - m.cost_per_year.sum() / base:.0%} |"
+                )
+        text.append("")
+    return "\n".join(text)
+
+
+def _traces(out: Path, traces: dict) -> str:
+    lines = []
+    for name, (_, with_usage) in traces.items():
+        label, _, how = TRACES[name]
+        if with_usage:
+            lines.append(f"- {label}: usage included.")
+        else:
+            lines.append(
+                f"- {label}: usage not included. Download the trace and extract the services in "
+                f"`workloads/{name}.parquet` with {how}."
+            )
+    return "\n".join(lines)
+
+
+def _card(template: Path, out: Path, traces: dict) -> None:
+    s = template.read_text()
+    s = s.replace("{{CONFIGS}}", _configs(out))
+    s = s.replace("{{RESULTS}}", _results(out))
+    s = s.replace("{{TRACES}}", _traces(out, traces))
+    s = s.replace("{{SOURCES}}", "\n".join(f"- {TRACES[n][1]}" for n in traces))
+    (out / "README.md").write_text(s)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--trace", action="append", required=True, help="NAME=DIR or NAME=DIR:ids")
     ap.add_argument("--runs", nargs="+", required=True, type=Path)
+    ap.add_argument("--card", type=Path, default=Path(__file__).parent.parent / "dataset" / "card.md")
     args = ap.parse_args()
 
     traces = {}
@@ -125,6 +235,8 @@ def main() -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
             df.to_parquet(path, index=False)
         print(f"{trace} {scenario}: {len(fc)} forecast rows, {len(res)} result rows")
+
+    _card(args.card, args.out, traces)
 
 
 if __name__ == "__main__":
