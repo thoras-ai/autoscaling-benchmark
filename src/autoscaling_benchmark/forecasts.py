@@ -22,14 +22,15 @@ too short to forecast.
 
 from __future__ import annotations
 
-import hashlib
 import json
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .workloads import Workload
@@ -49,8 +50,21 @@ def cache_path(out: Path, name: str, mode: str) -> Path:
 
 
 def fingerprint(w: Workload) -> str:
-    """Identifies the usage a forecast was made from (data and scenario)."""
-    return hashlib.sha256(w.usage.to_numpy().tobytes()).hexdigest()[:16]
+    """Identifies the usage a forecast was made from (data and scenario):
+    length, then sum, sum of squares and max per column. Compared with
+    `same_usage`, so last-bit differences between numpy builds still match."""
+    x = w.usage.to_numpy(dtype=float)
+    stats = [len(x)]
+    for col in x.T:
+        stats += [np.nansum(col), np.nansum(col * col), np.nanmax(col)]
+    return " ".join(repr(float(v)) for v in stats)
+
+
+def same_usage(a: str | None, b: str | None, rtol: float = 1e-9) -> bool:
+    if a is None or b is None:
+        return a == b
+    va, vb = a.split(), b.split()
+    return len(va) == len(vb) and all(math.isclose(float(x), float(y), rel_tol=rtol) for x, y in zip(va, vb))
 
 
 def check(out: Path, w: Workload, mode: str, **settings) -> None:
@@ -60,7 +74,11 @@ def check(out: Path, w: Workload, mode: str, **settings) -> None:
         return
     recorded = json.loads(meta.read_text())
     want = {"usage": fingerprint(w), **settings}
-    diff = {k: (recorded.get(k), v) for k, v in want.items() if recorded.get(k) != v}
+    diff = {
+        k: (recorded.get(k), v)
+        for k, v in want.items()
+        if not (same_usage(recorded.get(k), v) if k == "usage" else recorded.get(k) == v)
+    }
     if diff:
         raise ValueError(
             f"{w.name} ({mode}): stored forecasts differ from this run {diff}; use another --out"

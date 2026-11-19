@@ -375,3 +375,16 @@ def test_fill_actual_takes_the_peak_until_the_next_forecast():
     pred = pd.DataFrame({"timestamp": idx[[0, 15, 30]], "prediction": 1.0, "buffered": 1.1})
     got = forecasts.fill_actual(pred, series, horizon_min=15)
     assert got.actual.tolist() == [39.0, 24.0, 9.0]
+
+
+def test_fingerprint_ignores_last_bit_noise_but_not_a_scenario():
+    forecasts = import_module(f"{_pkg}.forecasts")
+    usage = pd.DataFrame(
+        {"cpu": np.linspace(0.1, 0.5, 600), "memory": np.full(600, 1e8)},
+        index=pd.date_range("2019-05-01", periods=600, freq="1min"),
+    )
+    w = _wl.Workload("svc", usage, 1.0, 2e8, None, None, 1)
+    noisy = _wl.Workload("svc", usage * (1 + 1e-15), 1.0, 2e8, None, None, 1)
+    grown = _wl.Workload("svc", usage.assign(cpu=usage.cpu * 1.001), 1.0, 2e8, None, None, 1)
+    assert forecasts.same_usage(forecasts.fingerprint(w), forecasts.fingerprint(noisy))
+    assert not forecasts.same_usage(forecasts.fingerprint(w), forecasts.fingerprint(grown))
