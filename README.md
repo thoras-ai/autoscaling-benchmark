@@ -18,7 +18,8 @@ B="uv run python -m autoscaling_benchmark"
 $B extract-alibaba     --trace-dir ~/alibaba-trace-v2018 --out data/alibaba-2018 --apps 40
 $B extract-google-2019 --trace-dir traces/google-2019 --out data/google-2019   # see traces/google-2019
 
-# 2. Thoras forecasts: copy DATASET/forecasts/<scenario>/ to DIR/forecasts/
+# 2. Thoras forecasts from the dataset
+$B unpack-forecasts DATASET/forecasts/alibaba-2018/growth.parquet --out DIR
 
 # 3. score every option
 $B compare    --data data/alibaba-2018 --out DIR --scenario growth --tune-days 3

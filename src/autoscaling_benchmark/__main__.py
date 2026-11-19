@@ -230,6 +230,11 @@ def main() -> None:
     )
     f.set_defaults(fn=cmd_forecast)
 
+    u = sub.add_parser("unpack-forecasts", help="Split a dataset forecasts file into DIR/forecasts/")
+    u.add_argument("file", type=Path)
+    u.add_argument("--out", required=True, type=Path)
+    u.set_defaults(fn=lambda a: print(f"{forecasts.unpack(a.file, a.out)} files written"))
+
     c = common(sub.add_parser("compare", help="Every policy as configured"))
     c.add_argument(
         "--tune-days", type=float, default=0.0, help="Tune Thoras on the first N days, score the rest"
