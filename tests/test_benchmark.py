@@ -316,3 +316,53 @@ def test_slice_keeps_a_kept_memory_limit():
     a = P.requests_as_set(10, 1.0, 50.0, np.ones(10))
     a.memory_limit = np.full(10, 100.0)
     assert (_c._slice(a, 4).memory_limit == 100.0).all()
+
+
+def test_dataset_files_load_and_unpack_like_the_originals(tmp_path):
+    forecasts = import_module(f"{_pkg}.forecasts")
+    usage = pd.DataFrame(
+        {"cpu": np.linspace(0.1, 0.5, 600), "memory": np.full(600, 1e8)},
+        index=pd.date_range("2019-05-01", periods=600, freq="1min"),
+    )
+    w = _wl.Workload("svc", usage, 1.0, 2e8, 2.0, None, 3, resolution_min=5)
+    (tmp_path / "workloads").mkdir()
+    (tmp_path / "usage").mkdir()
+    pd.DataFrame(
+        [
+            {
+                "trace": "t",
+                "workload": "svc",
+                "cpu_request": 1.0,
+                "memory_request": 2e8,
+                "cpu_limit": 2.0,
+                "memory_limit": None,
+                "replicas": 3.0,
+                "resolution_min": 5,
+            }
+        ]
+    ).to_parquet(tmp_path / "workloads" / "t.parquet")
+    u = usage.rename_axis("timestamp").reset_index().assign(trace="t", workload="svc")
+    u.to_parquet(tmp_path / "usage" / "t.parquet")
+    src = str(tmp_path / "usage" / "t.parquet")
+    back = _wl.load(src, "svc")
+    assert _wl.names(src) == ["svc"]
+    assert forecasts.fingerprint(back) == forecasts.fingerprint(w)
+    assert (back.cpu_limit, back.memory_limit, back.replicas, back.resolution_min) == (2.0, None, 3.0, 5)
+
+    made = forecasts.compute(w, tmp_path / "a", "balanced", f"{__name__}:fake_forecaster", "quick")
+    flat = pd.concat(
+        [made[m].predictions.assign(metric=m) for m in forecasts.METRICS], ignore_index=True
+    ).assign(
+        workload="svc",
+        mode="balanced",
+        usage_fingerprint=forecasts.fingerprint(w),
+        schedule="quick",
+        horizon_min=15,
+        every_min=15,
+    )
+    flat.to_parquet(tmp_path / "scenario.parquet")
+    assert forecasts.unpack(tmp_path / "scenario.parquet", tmp_path / "b") == 1
+    forecasts.check(tmp_path / "b", w, "balanced", schedule="quick", horizon_min=15, every_min=15)
+    got = forecasts.cached(tmp_path / "b", "svc", "balanced")
+    for m in forecasts.METRICS:
+        pd.testing.assert_frame_equal(got[m].predictions, made[m].predictions, check_dtype=False)

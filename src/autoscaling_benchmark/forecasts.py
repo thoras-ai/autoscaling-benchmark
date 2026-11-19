@@ -94,6 +94,22 @@ def write(out: Path, w: Workload, mode: str, result: dict, **settings) -> None:
     path.with_suffix(".json").write_text(json.dumps({"usage": fingerprint(w), **settings}))
 
 
+def unpack(file: Path, out: Path) -> int:
+    """Split a dataset forecasts file (one scenario) into <out>/forecasts/."""
+    df = pd.read_parquet(file)
+    n = 0
+    for (name, mode), g in df.groupby(["workload", "mode"], sort=False):
+        path = cache_path(out, name, mode)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        g[["metric", *COLUMNS]].to_parquet(path, index=False)
+        first = g.iloc[0]
+        settings = {k: first[k] for k in ("schedule", "horizon_min", "every_min") if pd.notna(first.get(k))}
+        settings = {k: (int(v) if k != "schedule" else v) for k, v in settings.items()}
+        path.with_suffix(".json").write_text(json.dumps({"usage": first["usage_fingerprint"], **settings}))
+        n += 1
+    return n
+
+
 def load_forecaster(spec: str) -> Callable:
     module, _, fn = spec.partition(":")
     if not fn:
