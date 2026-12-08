@@ -79,6 +79,9 @@ $B compare --data usage/google-2019.parquet --out out/google-spikes --scenario s
 ```
 
 Thoras's forecasting models are not published; the stored forecasts are.
+They were made on the Thoras operator's production schedule: the model is
+retrained adaptively and chosen per service from six candidates (`schedule`
+column in `forecasts/`).
 
 ## Sources
 

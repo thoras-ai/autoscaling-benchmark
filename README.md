@@ -6,7 +6,9 @@ each on CPU throttling, OOM kills and cost, on AWS and GCP prices.
 
 Built by [Thoras](https://thoras.ai). Thoras's forecasting models are not in
 this repository: the Thoras policies replay stored forecasts, published with
-the dataset. Every other policy runs from the code here.
+the dataset at
+[thoras-ai/autoscaling-benchmark](https://huggingface.co/datasets/thoras-ai/autoscaling-benchmark)
+on Hugging Face. Every other policy runs from the code here.
 
 ## Run
 
