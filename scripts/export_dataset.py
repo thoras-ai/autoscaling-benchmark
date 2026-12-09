@@ -161,10 +161,11 @@ def _results(out: Path) -> str:
                 if g.empty:
                     continue
                 base = g[g.policy == "requests_as_set"].cost_per_year.sum()
-                tuned = "thoras_reliability" if (g.policy == "thoras_reliability").any() else "thoras_tuned"
-                t, m = g[g.policy == tuned], g[g.policy == MANAGED[cloud]]
+                t, m = g[g.policy == "thoras_reliability"], g[g.policy == MANAGED[cloud]]
                 if t.empty:
-                    raise ValueError(f"{d.name} {scenario}: no tuned Thoras results")
+                    raise ValueError(
+                        f"{d.name} {scenario}: no thoras_reliability results (export needs --tuning replay)"
+                    )
                 text.append(
                     f"| {SCENARIOS[scenario]} | {cloud.upper()} | {MANAGED_NAME[cloud]} "
                     f"| {_pct(t.cpu_throttled_pct.mean())} | {_pct(m.cpu_throttled_pct.mean())} "

@@ -46,6 +46,13 @@ set.
 
 Per-service scores for every option are in `results/`.
 
+## Limits
+
+- Only Thoras is tuned per service; the other options run at their defaults.
+- Usage is the mean across a service's pods, so one hot pod is invisible.
+- Cost is pod requests only: bin-packing, consolidation and Auto Mode's
+  management fee are not modeled.
+
 ## Files
 
 | Path | Contents |
