@@ -271,6 +271,8 @@ def test_replay_tuning_picks_cheapest_candidate_meeting_targets():
     cands = [cand("low", 1.2), cand("mid", 1.6), cand("high", 3.0)]
     chosen = tuning.select_replay(cands, usage, idx[3 * 1440])
     assert chosen.label == "mid"  # low misses 1% of minutes, above the 0.1% target
+    cheap = tuning.select_replay(cands, usage, idx[3 * 1440], max_above=tuning.PROFILES["cost"])
+    assert cheap.label == "low"  # 1% of minutes is within the cost profile's 2%
     after = tuning.tuned_predictions(None, chosen, idx[3 * 1440])
     assert pd.DatetimeIndex(after.timestamp).min() >= idx[3 * 1440]  # observation mode before the cutoff
 

@@ -161,7 +161,7 @@ def _results(out: Path) -> str:
                 if g.empty:
                     continue
                 base = g[g.policy == "requests_as_set"].cost_per_year.sum()
-                t, m = g[g.policy == "thoras_tuned"], g[g.policy == MANAGED[cloud]]
+                t, m = g[g.policy == "thoras_reliability"], g[g.policy == MANAGED[cloud]]
                 text.append(
                     f"| {SCENARIOS[scenario]} | {cloud.upper()} | {MANAGED_NAME[cloud]} "
                     f"| {_pct(t.cpu_throttled_pct.mean())} | {_pct(m.cpu_throttled_pct.mean())} "

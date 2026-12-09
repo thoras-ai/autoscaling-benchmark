@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import alibaba, comparisons, forecasts, scenarios, workloads
+from . import alibaba, comparisons, forecasts, scenarios, tuning, workloads
 from .scoring import head_to_head, summarize, table, to_markdown
 
 
@@ -127,7 +127,7 @@ def cmd_compare(args):
             f", scenario {args.scenario}" if args.scenario else ""
         )
         text += to_markdown(summary, title)
-        for p in ("thoras", "thoras_tuned"):
+        for p in ("thoras", "thoras_tuned", *(f"thoras_{n}" for n in tuning.PROFILES)):
             if p in set(grp.policy):
                 for other in (managed[cloud], "native_vpa"):
                     text += "\n" + table(head_to_head(grp, p, other)) + "\n"

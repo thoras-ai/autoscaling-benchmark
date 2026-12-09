@@ -35,7 +35,9 @@ BALANCED_BUFFERS = (0.0, 0.1, 0.2, 0.3, 0.4, 0.6, 0.8, 1.0)
 ASSURANCE_BUFFERS = (0.0, 0.1, 0.2, 0.3, 0.5)
 PERCENTILES = (0.90, 0.95, 0.99)
 COVERAGE_TARGET = 0.95
-CPU_MAX_ABOVE = 0.001  # share of observed minutes usage may sit above the request
+# Share of observed minutes usage may sit above the request, per tuning profile.
+PROFILES = {"reliability": 0.001, "balanced": 0.005, "cost": 0.02}
+CPU_MAX_ABOVE = PROFILES["reliability"]
 PLAYBOOK_BUFFERS = (0.2, 0.3, 0.5, 0.8, 1.0)
 PLAYBOOK_SCALE_UP, PLAYBOOK_SCALE_DOWN = 0.10, 0.30
 RULES = ("replay", "playbook", "coverage")
@@ -122,16 +124,17 @@ def select_replay(
     scale_down: float = 0.0,
     scale_up: float = 0.0,
     since: pd.Timestamp | None = None,
+    max_above: float = CPU_MAX_ABOVE,
 ) -> Candidate:
     """Cheapest candidate whose request stays above usage in all but
-    CPU_MAX_ABOVE of the minutes observed before `cutoff` (from `since`, if
+    `max_above` of the minutes observed before `cutoff` (from `since`, if
     given), applied under the given scaling thresholds."""
     rows = []
     for c in cands:
         alloc, used = _replay(c.predictions, usage, cutoff, scale_down, scale_up, since)
         if alloc.size:
             miss = float(np.mean(used > alloc))
-            rows.append((miss <= CPU_MAX_ABOVE, miss, float(alloc.mean()), c))
+            rows.append((miss <= max_above, miss, float(alloc.mean()), c))
     ok = [r for r in rows if r[0]]
     pool = ok or [r for r in rows if r[1] == min(x[1] for x in rows)]
     return min(pool, key=lambda r: r[2])[3]
