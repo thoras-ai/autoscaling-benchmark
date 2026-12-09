@@ -156,8 +156,12 @@ def compare(
         fc = _forecasts(w, out, "balanced")
         portable.insert(0, thoras(w, fc["cpu"].predictions, fc["memory"].predictions))
         if start:
-            tuned, extra = _tuned(w, out, fc, w.usage.index[start], tuning_rule, observe_days)
-            portable.insert(0, tuned)
+            profiles = tuning.PROFILES if tuning_rule == "replay" else {"tuned": None}
+            for name, max_above in reversed(profiles.items()):
+                tuned, picks = _tuned(w, out, fc, w.usage.index[start], tuning_rule, observe_days, max_above)
+                tuned.policy = f"thoras_{name}"
+                portable.insert(0, tuned)
+                extra |= {k if name == "tuned" else f"{k}_{name}": v for k, v in picks.items()}
     # Thoras, VPA, HPA and requests as set run the same on either cloud; only prices differ.
     # Each cloud adds its own managed option.
     clouds = {
@@ -179,7 +183,13 @@ def compare(
 
 
 def _tuned(
-    w: Workload, out: Path, fc: dict, cutoff: pd.Timestamp, rule: str = "replay", observe_days: float = 0.0
+    w: Workload,
+    out: Path,
+    fc: dict,
+    cutoff: pd.Timestamp,
+    rule: str = "replay",
+    observe_days: float = 0.0,
+    max_above: float | None = None,
 ) -> tuple[P.Allocation, dict]:
     """Observation mode until `cutoff`, then the settings `rule` picks from it.
     With `observe_days`, only that many days before the cutoff are used."""
@@ -202,7 +212,11 @@ def _tuned(
             )
         else:
             chosen = tuning.select_replay(
-                tuning.candidates(fc[m].predictions, a_pred, w.usage[m]), w.usage[m], cutoff, since=since
+                tuning.candidates(fc[m].predictions, a_pred, w.usage[m]),
+                w.usage[m],
+                cutoff,
+                since=since,
+                max_above=tuning.CPU_MAX_ABOVE if max_above is None else max_above,
             )
         picks[f"{m}_tuned_config"] = chosen.label
         preds[m] = tuning.tuned_predictions(fc[m].predictions, chosen, cutoff)
