@@ -135,7 +135,7 @@ N. `--observe-days` limits tuning to that many days before the cutoff.
 
 | `--tuning` | Rule |
 |---|---|
-| `replay` (default) | Replay each candidate (balanced x buffer 0-100%, assurance_optimized x buffer 0-50%, historical p90/p95/p99) against the observed minutes; take the cheapest whose CPU and memory requests stay above usage in all but 0.5% of them. The memory limit stays as the deployment set it and OOM remediation is on, as in customer configurations. |
+| `replay` (default) | Replay each candidate (balanced x buffer 0-100%, assurance_optimized x buffer 0-50%, historical p90/p95/p99) against the observed minutes; take the cheapest whose CPU and memory requests stay above usage in all but 0.1% of them. The memory limit stays as the deployment set it and OOM remediation is on, as in customer configurations. |
 | `playbook` | The customer configuration as written: 20% minimum buffer, 4h forecasts every hour (forecast with `--horizon-min 240 --every-min 60`), scale up over 10%, scale down over 30%. |
 | `coverage` | >= 95% peak coverage, then lowest overshoot. |
 
