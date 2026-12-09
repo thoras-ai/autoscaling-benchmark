@@ -110,7 +110,7 @@ a Thoras forecast made from it applies from t + resolution.
 | Policy | What it does |
 |---|---|
 | `thoras` | Forecasts applied as per-pod requests, default settings: no scaling thresholds, OOM remediation off, memory limit lowered with the request. |
-| `thoras_reliability`, `thoras_balanced`, `thoras_cost` | Tuned Thoras at three profiles; see below. |
+| `thoras_reliability`, `thoras_balanced`, `thoras_savings` | Tuned Thoras at three profiles; see below. |
 | `requests_as_set` | The requests teams set: vanilla EKS, EKS Auto Mode without resource optimization, GKE Standard. |
 | `native_vpa` | Upstream VPA recommender and updater defaults, `updateMode: Auto`. |
 | `hpa_cpu` | HPA on CPU at 70% utilization, minReplicas 1. |
@@ -135,7 +135,7 @@ N. `--observe-days` limits tuning to that many days before the cutoff.
 
 | `--tuning` | Rule |
 |---|---|
-| `replay` (default) | Replay each candidate (balanced x buffer 0-100%, assurance_optimized x buffer 0-50%, historical p90/p95/p99) against the observed minutes; take the cheapest whose CPU and memory requests stay above usage in all but a profile's share of them: 0.1% (`thoras_reliability`), 0.5% (`thoras_balanced`) or 2% (`thoras_cost`). The memory limit stays as the deployment set it and OOM remediation is on, as in customer configurations. |
+| `replay` (default) | Replay each candidate (balanced x buffer 0-100%, assurance_optimized x buffer 0-50%, historical p90/p95/p99) against the observed minutes; take the cheapest whose CPU and memory requests stay above usage in all but a profile's share of them: 0.1% (`thoras_reliability`), 0.5% (`thoras_balanced`) or 2% (`thoras_savings`). The memory limit stays as the deployment set it and OOM remediation is on, as in customer configurations. |
 | `playbook` (one `thoras_tuned` policy) | The customer configuration as written: 20% minimum buffer, 4h forecasts every hour (forecast with `--horizon-min 240 --every-min 60`), scale up over 10%, scale down over 30%. |
 | `coverage` | >= 95% peak coverage, then lowest overshoot. |
 

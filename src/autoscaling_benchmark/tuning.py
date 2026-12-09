@@ -36,7 +36,7 @@ ASSURANCE_BUFFERS = (0.0, 0.1, 0.2, 0.3, 0.5)
 PERCENTILES = (0.90, 0.95, 0.99)
 COVERAGE_TARGET = 0.95
 # Share of observed minutes usage may sit above the request, per tuning profile.
-PROFILES = {"reliability": 0.001, "balanced": 0.005, "cost": 0.02}
+PROFILES = {"reliability": 0.001, "balanced": 0.005, "savings": 0.02}
 CPU_MAX_ABOVE = PROFILES["reliability"]
 PLAYBOOK_BUFFERS = (0.2, 0.3, 0.5, 0.8, 1.0)
 PLAYBOOK_SCALE_UP, PLAYBOOK_SCALE_DOWN = 0.10, 0.30

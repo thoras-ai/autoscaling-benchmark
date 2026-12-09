@@ -28,7 +28,7 @@ Full disclosure: this benchmark was built by [Thoras](https://thoras.ai).
 |---|---|---|
 | Thoras (reliability-tuned) | AWS, GCP | Thoras forecasts as per-pod requests, tuned per service on the observed days only: the cheapest settings whose requests stay above usage in all but 0.1% of observed minutes |
 | Thoras (balanced-tuned) | AWS, GCP | As above, 0.5% of observed minutes |
-| Thoras (cost-tuned) | AWS, GCP | As above, 2% of observed minutes |
+| Thoras (savings-tuned) | AWS, GCP | As above, 2% of observed minutes |
 | Thoras (default) | AWS, GCP | Thoras forecasts as per-pod requests, default settings |
 | EKS Auto Mode resource optimization | AWS | Balanced profile |
 | GKE Autopilot | GCP | Requests raised to Autopilot's minimums and ratio, at Autopilot pod prices |
