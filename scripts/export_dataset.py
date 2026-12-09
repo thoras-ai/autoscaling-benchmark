@@ -176,6 +176,48 @@ def _results(out: Path) -> str:
     return "\n".join(text)
 
 
+OPTION_NAMES = {
+    "thoras_reliability": "Thoras (reliability-tuned)",
+    "thoras_balanced": "Thoras (balanced-tuned)",
+    "thoras_savings": "Thoras (savings-tuned)",
+    "thoras": "Thoras (default)",
+    "eks_resource_optimization": "EKS Auto Mode resource optimization",
+    "gke_autopilot": "GKE Autopilot",
+    "native_vpa": "Kubernetes VPA",
+    "hpa_cpu": "Kubernetes HPA",
+    "requests_as_set": "Requests as set",
+}
+
+
+def _averages(out: Path) -> str:
+    """One row per option: throttling averaged over runs, cost against requests as set at AWS prices (Autopilot at GCP)."""
+    df = pd.concat(
+        [
+            pd.read_parquet(f).assign(run=f"{d.name}/{f.stem}")
+            for d in (out / "results").iterdir()
+            for f in d.glob("*.parquet")
+        ],
+        ignore_index=True,
+    )
+    rows = []
+    for policy, name in OPTION_NAMES.items():
+        cloud = "gcp" if policy == "gke_autopilot" else "aws"
+        g = df[(df.policy == policy) & (df.cloud == cloud)]
+        if g.empty:
+            continue
+        base = df[(df.policy == "requests_as_set") & (df.cloud == cloud)].cost_per_year.sum()
+        change = g.cost_per_year.sum() / base - 1
+        cost = (
+            "baseline"
+            if policy == "requests_as_set"
+            else f"{abs(change):.0%} {'lower' if change < 0 else 'higher'}"
+        )
+        rows.append((g.groupby("run").cpu_throttled_pct.mean().mean(), name, cost))
+    lines = ["| Option | CPU throttled | Cost vs. requests as set |", "|---|---|---|"]
+    lines += [f"| {name} | {_pct(t)} | {cost} |" for t, name, cost in sorted(rows)]
+    return "\n".join(lines)
+
+
 def _traces(out: Path, traces: dict) -> str:
     lines = []
     for name, (_, with_usage) in traces.items():
@@ -193,6 +235,7 @@ def _traces(out: Path, traces: dict) -> str:
 def _card(template: Path, out: Path, traces: dict) -> None:
     s = template.read_text()
     s = s.replace("{{CONFIGS}}", _configs(out))
+    s = s.replace("{{AVERAGES}}", _averages(out))
     s = s.replace("{{RESULTS}}", _results(out))
     s = s.replace("{{TRACES}}", _traces(out, traces))
     s = s.replace("{{SOURCES}}", "\n".join(f"- {TRACES[n][1]}" for n in traces))

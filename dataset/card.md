@@ -38,6 +38,16 @@ Full disclosure: this benchmark was built by [Thoras](https://thoras.ai).
 
 ## Results
 
+### All options, averaged
+
+CPU throttled is the share of minutes with CPU above the limit, averaged over
+all services and dataset and scenario runs. Cost is the yearly cost of pod
+requests against requests as set, at AWS prices (GKE Autopilot at GCP prices).
+
+{{AVERAGES}}
+
+### By scenario
+
 Thoras (reliability-tuned) against each cloud's own option. CPU throttled is the share of
 minutes with CPU above the limit; saved is the cost cut against requests as
 set.
