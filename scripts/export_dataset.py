@@ -164,7 +164,7 @@ def _results(out: Path) -> str:
                 t, m = g[g.policy == "thoras_reliability"], g[g.policy == MANAGED[cloud]]
                 if t.empty:
                     raise ValueError(
-                        f"{d.name} {scenario}: no thoras_reliability results (export needs --tuning replay)"
+                        f"{d.name} {scenario}: no thoras_reliability results (run compare with --tune-days and --tuning replay)"
                     )
                 text.append(
                     f"| {SCENARIOS[scenario]} | {cloud.upper()} | {MANAGED_NAME[cloud]} "
