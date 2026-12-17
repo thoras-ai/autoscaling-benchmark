@@ -233,10 +233,11 @@ def read(path: Path, min_days: float = 1.0) -> tuple[list[dict], list[tuple[str,
 
 
 def extract(path: Path, out: Path, name: str, min_days: float = 1.0) -> tuple[int, list[tuple[str, str]]]:
-    """Write OUT/workloads/<name>.parquet and OUT/usage/<name>.parquet."""
+    """Write OUT/workloads/<name>.parquet and OUT/usage/<name>.parquet. Writes
+    nothing when no container could be read."""
     rows, skipped = read(path, min_days=min_days)
     if not rows:
-        raise ValueError(f"{path}: no container could be read; skipped: {skipped}")
+        return 0, skipped
     table = pd.DataFrame([{k: v for k, v in r.items() if k != "usage"} for r in rows]).assign(trace=name)
     usage = pd.concat(
         [r["usage"].reset_index().assign(trace=name, workload=r["workload"]) for r in rows], ignore_index=True
