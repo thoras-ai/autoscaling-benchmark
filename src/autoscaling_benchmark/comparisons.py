@@ -86,7 +86,19 @@ def scored(w: Workload, alloc: P.Allocation, start: int = 0, prices: Prices | No
         w.memory_limit_ratio,
         prices,
     )
-    return as_row(s, workload=w.name, days=(w.n - start) / MINUTES_PER_DAY, **extra)
+    row = as_row(s, workload=w.name, days=(w.n - start) / MINUTES_PER_DAY, **extra)
+    if alloc.policy == "requests_as_recorded" and w.recorded is not None:
+        # Recorded usage never exceeds the limit it ran under, so the replay cannot show
+        # its own kills or throttling: take them from the recording.
+        ctx = recorded_context(w, start)
+        kills = int(ctx["recorded_oom_kills"])
+        row |= {
+            "oom_kills": kills,
+            "restarts": kills + s.evictions,
+            "cpu_throttled_pct": ctx["cpu_capped_pct"],
+            "oom_minutes": float("nan"),  # not recorded
+        }
+    return row
 
 
 def _slice(a: P.Allocation, start: int) -> P.Allocation:
@@ -136,7 +148,7 @@ def recorded_context(w: Workload, start: int = 0) -> dict:
     have been higher than any policy here is scored against."""
     rec = w.recorded.iloc[start:]
     cpu = w.cpu[start:]
-    limit = rec["cpu_limit"].to_numpy(dtype=float)
+    limit = w.recorded["cpu_limit"].ffill().iloc[start:].to_numpy(dtype=float)  # as the replay holds it
     valid = ~np.isnan(cpu) & ~np.isnan(limit)
     capped = valid & (cpu >= CAPPED_SHARE * np.where(valid, limit, np.inf))
     return {

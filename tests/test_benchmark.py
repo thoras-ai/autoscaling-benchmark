@@ -629,7 +629,7 @@ def test_requests_as_recorded_replays_what_the_cluster_ran():
     )
     a = P.requests_as_recorded(rec, 0.8, 2e8, np.full(n, 1.0))
     assert list(a.cpu) == [1.0, 1.0, 0.5, 0.5, 0.5, 0.5]  # a gap keeps the last recorded request
-    assert list(a.replicas) == [3.0] * n
+    assert list(a.replicas) == [1.0] * n  # the replica count every policy runs at
     assert a.resizes == [2]
     assert a.memory_limit is None
     cpu = np.array([0.7, 0.7, 0.7, 0.5, 0.7, 0.7])
@@ -676,6 +676,8 @@ def test_recorded_context_counts_minutes_at_the_cpu_limit():
     w = _wl.Workload("svc", usage, 0.2, 2e8, 0.3, None, 1, recorded=rec)
     assert _cmp.recorded_context(w) == {"recorded_oom_kills": 2.0, "cpu_capped_pct": 0.3}
     assert _cmp.recorded_context(w, start=5) == {"recorded_oom_kills": 2.0, "cpu_capped_pct": 0.0}
+    rec.loc[rec.index[1], "cpu_limit"] = np.nan  # a gap in the record holds the limit, as the replay does
+    assert _cmp.recorded_context(w)["cpu_capped_pct"] == 0.3
 
 
 def test_a_scenario_drops_what_the_cluster_ran():
@@ -697,3 +699,65 @@ def test_savings_preview_polled_oom_kills_land_in_their_minute(tmp_path):
     rows, _ = _sp.read(f)
     kills = rows[0]["usage"]["recorded_oom_kills"]
     assert kills.sum() == 1 and kills.iloc[5] == 1  # the step 10:05:00-10:05:30
+
+
+def test_requests_as_recorded_starts_at_the_first_request_and_holds_limits():
+    rec = pd.DataFrame(
+        {
+            "cpu_request": [np.nan, 1.0, 1.0, 1.0],
+            "memory_request": [2e8] * 4,
+            "cpu_limit": [np.nan] * 4,
+            "memory_limit": [3e8, np.nan, np.nan, 3e8],
+        }
+    )
+    a = P.requests_as_recorded(rec, 0.8, 2e8, np.ones(4))
+    assert list(a.cpu) == [1.0] * 4 and a.resizes == []
+    assert list(a.memory_limit) == [3e8] * 4 and a.cpu_limit is None
+
+
+def test_requests_as_recorded_takes_kills_and_throttling_from_the_recording():
+    n = 1440
+    usage = pd.DataFrame(
+        {"cpu": np.full(n, 0.3), "memory": np.full(n, 2e8)},
+        index=pd.date_range("2026-01-01", periods=n, freq="1min"),
+    )
+    rec = pd.DataFrame(
+        {
+            "cpu_request": [0.2] * n,
+            "memory_request": [2e8] * n,
+            "cpu_limit": [0.3] * n,
+            "memory_limit": [2e8] * n,
+            "oom_kills": [0.0] * (n - 1) + [3.0],
+        },
+        index=usage.index,
+    )
+    w = _wl.Workload("svc", usage, 0.2, 2e8, 0.3, 2e8, 1, recorded=rec)
+    got = {x["policy"]: x for x in _cmp.compare(w, None, baselines_only=True) if x["cloud"] == "aws"}
+    r = got["requests_as_recorded"]
+    assert (r["oom_kills"], r["restarts"], r["cpu_throttled_pct"]) == (3, 3, 1.0)
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_oom_kills_off_the_minute_are_kept(tmp_path):
+    ms = _container([0.1] * 10, [1e8] * 10, [0.5] * 10, [2e8] * 10)
+    ms.append(_metric("thoras.container.oom_kills", [None] * 4 + [1] + [None] * 5, 60))
+    f = _export(tmp_path / "x.json", {"app": (ms, None)})
+    doc = json.loads(f.read_text())
+    for r in doc["resourceMetrics"]:  # usage sampled at :17, kills still at :00
+        for sm in r.get("scopeMetrics", []):
+            for m in sm["metrics"]:
+                if m["name"] != "thoras.container.oom_kills":
+                    for p in _all_points({"resourceMetrics": [{"scopeMetrics": [{"metrics": [m]}]}]}):
+                        p["timeUnixNano"] = str(int(p["timeUnixNano"]) + 17 * 10**9)
+    f.write_text(json.dumps(doc))
+    rows, _ = _sp.read(f)
+    kills = rows[0]["usage"]["recorded_oom_kills"]
+    assert kills.sum() == 1 and kills.iloc[2] == 1  # the step 3:00-4:00 falls in the minute from 2:17
+
+
+def _all_points(doc):
+    for r in doc["resourceMetrics"]:
+        for sm in r.get("scopeMetrics", []):
+            for m in sm["metrics"]:
+                for kind in ("gauge", "sum"):
+                    yield from m.get(kind, {}).get("dataPoints", [])

@@ -62,25 +62,29 @@ def requests_as_recorded(
 ) -> Allocation:
     """What the cluster actually ran, minute by minute, as a savings-preview
     export recorded it: another autoscaler's decisions, or changes made by hand.
-    A gap in the record keeps the last recorded value; before the first, the
-    median request and replica count."""
+    A gap in the record keeps the last recorded value, and the first recorded
+    request also covers the minutes before it. Scored at `replicas`, the count
+    every other policy runs at, so cost compares requests alone."""
 
-    def col(name: str, fallback) -> np.ndarray:
-        s = recorded[name].ffill().to_numpy(dtype=float)
+    def col(name: str, fallback: float) -> np.ndarray:
+        s = recorded[name].ffill().bfill().to_numpy(dtype=float)
         return np.where(np.isnan(s), fallback, s)
+
+    def limit(name: str) -> np.ndarray | None:
+        s = recorded[name].ffill().to_numpy(dtype=float)  # before the first point: none set
+        return None if np.isnan(s).all() else s
 
     cpu = col("cpu_request", cpu_request)
     memory = col("memory_request", memory_request)
     changed = (np.diff(cpu) != 0) | (np.diff(memory) != 0)
-    limit = {k: recorded[k].to_numpy(dtype=float) for k in ("cpu_limit", "memory_limit")}
     return Allocation(
         policy="requests_as_recorded",
         cpu=cpu,
         memory=memory,
-        replicas=col("replicas", replicas),
+        replicas=replicas,
         resizes=list(np.flatnonzero(changed) + 1),
-        cpu_limit=limit["cpu_limit"] if not np.isnan(limit["cpu_limit"]).all() else None,
-        memory_limit=limit["memory_limit"] if not np.isnan(limit["memory_limit"]).all() else None,
+        cpu_limit=limit("cpu_limit"),
+        memory_limit=limit("memory_limit"),
     )
 
 

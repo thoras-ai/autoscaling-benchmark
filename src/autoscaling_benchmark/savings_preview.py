@@ -211,7 +211,8 @@ def read(path: Path, min_days: float = 1.0) -> tuple[list[dict], list[tuple[str,
         u["recorded_oom_kills"] = 0.0
         if OOM_KILLS in metrics:  # a point counts the kills in the step that ends at it
             kills = _points(metrics[OOM_KILLS])
-            at = (kills.index - source_step).floor("1min")
+            at = kills.index - source_step
+            at = minute[0] + (at - minute[0]).floor("1min")  # onto the usage minutes, whatever their second
             kills = kills.groupby(at).sum()  # kills in steps outside the usage are dropped
             u["recorded_oom_kills"] = kills.reindex(minute).fillna(0.0)
         rows.append(

@@ -122,9 +122,12 @@ recorded. Thoras forecasts for the workloads come from Thoras.
 
 The export also records what the cluster ran each minute, which
 `requests_as_recorded` replays. When an autoscaler already manages the
-cluster, that policy is the autoscaler as it ran, scored the same way as the
-others. Its usage is also the usage every other policy is replayed against,
-which is fair to all of them except where the autoscaler capped it: a
+cluster, that policy is the autoscaler as it ran, at the same replica count as
+the other policies so cost compares requests. Recorded usage never exceeds the
+limit it ran under, so its OOM kills and throttled minutes come from the
+recording: the kills the cluster recorded and the minutes at 95% or more of
+its CPU limit. Its usage is also the usage every other policy is replayed
+against, which is fair to all of them except where the autoscaler capped it: a
 container held at its CPU limit records what the limit allowed, not what it
 wanted. `compare` reports per workload the share of minutes with CPU at 95%
 or more of the recorded limit (`cpu_capped_pct`) and the OOM kills the cluster
@@ -159,7 +162,7 @@ a Thoras forecast made from it applies from t + resolution.
 | `thoras` | Forecasts applied as per-pod requests, default settings: no scaling thresholds, OOM remediation off, memory limit lowered with the request. |
 | `thoras_reliability`, `thoras_balanced`, `thoras_savings` | Tuned Thoras at three profiles; see below. |
 | `requests_as_set` | The requests teams set: vanilla EKS, EKS Auto Mode without resource optimization, GKE Standard. |
-| `requests_as_recorded` | Savings-preview exports only. The requests, limits and replicas the cluster ran, minute by minute: another autoscaler's decisions when one manages the workload. |
+| `requests_as_recorded` | Savings-preview exports only. The requests and limits the cluster ran, minute by minute: another autoscaler's decisions when one manages the workload. |
 | `native_vpa` | Upstream VPA recommender and updater defaults, `updateMode: Auto`. |
 | `hpa_cpu` | HPA on CPU at 70% utilization, minReplicas 1. |
 | `eks_resource_optimization` | AWS only. EKS Auto Mode resource optimization, Balanced profile. |
