@@ -78,7 +78,12 @@ def same_usage(a: str | None, b: str | None, rtol: float = 1e-9) -> bool:
 def check(out: Path, w: Workload, mode: str, **settings) -> None:
     """Raise if the stored forecast was made from other usage or settings."""
     meta = cache_path(out, w.name, mode).with_suffix(".json")
-    if not meta.exists():
+    if not meta.exists():  # nothing recorded: reusable only by a run without a version
+        if settings.get("forecaster_version") is not None:
+            raise ValueError(
+                f"{w.name} ({mode}): stored forecasts record no forecaster_version, "
+                f"this run is {settings['forecaster_version']}; use another --out"
+            )
         return
     recorded = json.loads(meta.read_text())
     want = {"usage": fingerprint(w), **settings}
@@ -116,10 +121,13 @@ def write(out: Path, w: Workload, mode: str, result: dict, **settings) -> None:
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     path = cache_path(out, w.name, mode)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    # The sidecar goes first: a forecast is reused only once its Parquet exists, so an
+    # interrupted write never leaves forecasts without the settings they were made with.
+    meta, tmp = path.with_suffix(".json"), path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"usage": fingerprint(w), **settings}))
+    os.replace(tmp, meta)
     df.to_parquet(tmp, index=False)
     os.replace(tmp, path)  # an interrupted write never leaves a truncated file
-    path.with_suffix(".json").write_text(json.dumps({"usage": fingerprint(w), **settings}))
 
 
 def unpack(file: Path, out: Path) -> int:
@@ -129,13 +137,38 @@ def unpack(file: Path, out: Path) -> int:
     for (name, mode), g in df.groupby(["workload", "mode"], sort=False):
         path = cache_path(out, name, mode)
         path.parent.mkdir(parents=True, exist_ok=True)
-        g[["metric", *[c for c in COLUMNS if c in g]]].to_parquet(path, index=False)
         first = g.iloc[0]
-        settings = {k: first[k] for k in ("schedule", "horizon_min", "every_min") if pd.notna(first.get(k))}
-        settings = {k: (int(v) if k != "schedule" else v) for k, v in settings.items()}
-        path.with_suffix(".json").write_text(json.dumps({"usage": first["usage_fingerprint"], **settings}))
+        keys = ("schedule", "horizon_min", "every_min", "forecaster_version")
+        settings = {k: first[k] for k in keys if pd.notna(first.get(k))}
+        settings = {k: (int(v) if k in ("horizon_min", "every_min") else v) for k, v in settings.items()}
+        # Drop the old forecast, then write the sidecar, then the new forecast: an
+        # interrupted unpack never leaves a forecast beside another one's sidecar.
+        path.unlink(missing_ok=True)
+        meta, tmp = path.with_suffix(".json"), path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"usage": first["usage_fingerprint"], **settings}))
+        os.replace(tmp, meta)
+        g[["metric", *[c for c in COLUMNS if c in g]]].to_parquet(tmp, index=False)
+        os.replace(tmp, path)
         n += 1
     return n
+
+
+def forecaster_version(spec: str, version: str | None = None) -> str | None:
+    """`version`, or else the forecaster module's `VERSION`: recorded with
+    every forecast so results name the model version they came from."""
+    if version is None or version == "":
+        version = getattr(import_module(spec.partition(":")[0]), "VERSION", None)
+    return None if version is None or version == "" else str(version)
+
+
+def stored_versions(out: Path) -> set:
+    """The forecaster versions of the forecasts stored under `out` (None for
+    ones recorded without a version)."""
+    found = set()
+    for path in (Path(out) / "forecasts").glob("*.parquet"):
+        meta = path.with_suffix(".json")
+        found.add(json.loads(meta.read_text()).get("forecaster_version") if meta.exists() else None)
+    return found
 
 
 def load_forecaster(spec: str) -> Callable:
@@ -153,9 +186,14 @@ def compute(
     schedule: str,
     horizon_min: int = 15,
     every_min: int = 15,
+    version: str | None = None,
 ) -> dict:
-    """Forecast both metrics, store them, and return them. Reuses stored ones."""
+    """Forecast both metrics, store them, and return them. Reuses stored ones,
+    and refuses ones recorded with another forecaster version (a forecast
+    stored without one counts as version None). `version` defaults to the
+    forecaster module's `VERSION`."""
     settings = {"schedule": schedule, "horizon_min": horizon_min, "every_min": every_min}
+    settings["forecaster_version"] = forecaster_version(forecaster, version)
     hit = cached(out, w.name, mode)
     if hit is not None:
         check(out, w, mode, **settings)

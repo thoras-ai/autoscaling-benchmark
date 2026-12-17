@@ -80,9 +80,11 @@ def _forecasts(run: Path, trace: str, source: str, scenario: str) -> pd.DataFram
                     schedule=recorded.get("schedule"),
                     horizon_min=recorded.get("horizon_min"),
                     every_min=recorded.get("every_min"),
+                    forecaster_version=recorded.get("forecaster_version"),
                 )
             )
     df = pd.concat(frames, ignore_index=True)
+    df["forecaster_version"] = df["forecaster_version"].astype("string")
     lead = ["trace", "scenario", "workload", "mode", "metric"]
     return df[lead + [c for c in df.columns if c not in lead]]
 
@@ -273,7 +275,8 @@ def main() -> None:
         fc = _forecasts(run, trace, source, scenario)
         if not traces[trace][1]:  # `actual` is derived usage; compare recomputes it from the trace
             fc = fc.drop(columns="actual")
-        res = pd.read_csv(run / "compare.csv").assign(
+        # a version is a label: "5.10" stays "5.10", and only an empty field is missing
+        res = pd.read_csv(run / "compare.csv", converters={"forecaster_version": lambda v: v or None}).assign(
             trace=trace,
             scenario=scenario,
             tune_days=cfg.get("tune_days"),

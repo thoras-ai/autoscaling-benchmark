@@ -189,6 +189,14 @@ def compare(
         extra |= recorded_context(w, start)
     if not baselines_only:
         fc = _forecasts(w, out, "balanced")
+        versions = {
+            forecasts.settings(out, w.name, m).get("forecaster_version")
+            for m in forecasts.MODES
+            if forecasts.cache_path(out, w.name, m).exists()
+        }
+        if len(versions) > 1:
+            raise ValueError(f"{w.name}: modes forecast by different forecaster versions {versions}")
+        extra["forecaster_version"] = versions.pop()
         portable.insert(0, thoras(w, fc["cpu"].predictions, fc["memory"].predictions))
         if start:
             profiles = tuning.PROFILES if tuning_rule == "replay" else {"tuned": None}
@@ -338,6 +346,7 @@ def run_one(command: str, source: str, name: str, out: str, opts: dict, scenario
                     opts["schedule"],
                     opts["horizon_min"],
                     opts["every_min"],
+                    opts.get("version"),
                 )
             rows = []
         else:

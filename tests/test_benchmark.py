@@ -408,6 +408,122 @@ def test_fingerprint_sees_order_and_matches_missing_metrics():
     assert forecasts.same_usage(fp([1.0, 2.0, 4.0], nan), fp([1.0, 2.0, 4.0], nan))
 
 
+def _versioned_workload(n=120):
+    usage = pd.DataFrame(
+        {"cpu": np.linspace(0.1, 0.5, n), "memory": np.full(n, 1e8)},
+        index=pd.date_range("2026-01-01", periods=n, freq="1min"),
+    )
+    return _wl.Workload("svc", usage, 1.0, 2e8, None, None, 1)
+
+
+def test_forecasts_record_the_forecaster_version(tmp_path, monkeypatch):
+    import sys
+
+    forecasts = import_module(f"{_pkg}.forecasts")
+    w, spec = _versioned_workload(), f"{__name__}:fake_forecaster"
+    monkeypatch.setattr(sys.modules[__name__], "VERSION", "5.18.0+fast", raising=False)
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+    assert forecasts.settings(tmp_path, "svc", "balanced")["forecaster_version"] == "5.18.0+fast"
+    with pytest.raises(ValueError, match="forecaster_version"):
+        forecasts.compute(w, tmp_path, "balanced", spec, "quick", version="5.19.0")
+    monkeypatch.delattr(sys.modules[__name__], "VERSION")
+    with pytest.raises(ValueError, match="forecaster_version"):  # nor by a run with no version
+        forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+
+
+def test_forecasts_stored_without_a_version_count_as_none(tmp_path, monkeypatch):
+    import sys
+
+    forecasts = import_module(f"{_pkg}.forecasts")
+    w, spec = _versioned_workload(), f"{__name__}:fake_forecaster"
+    first = forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+    meta = forecasts.cache_path(tmp_path, "svc", "balanced").with_suffix(".json")
+    meta.write_text(
+        json.dumps({k: v for k, v in json.loads(meta.read_text()).items() if k != "forecaster_version"})
+    )
+    again = forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+    pd.testing.assert_frame_equal(again["cpu"].predictions, first["cpu"].predictions, check_dtype=False)
+    monkeypatch.setattr(sys.modules[__name__], "VERSION", "5.18.0", raising=False)
+    with pytest.raises(ValueError, match="forecaster_version"):
+        forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+
+
+def test_forecaster_versions_are_strings_and_blank_is_none():
+    forecasts = import_module(f"{_pkg}.forecasts")
+    spec = f"{__name__}:fake_forecaster"
+    assert forecasts.forecaster_version(spec, 518) == "518"
+    assert forecasts.forecaster_version(spec, "") is None
+
+
+def test_forecast_refuses_an_out_from_another_version_before_forecasting(tmp_path):
+    import argparse
+
+    forecasts = import_module(f"{_pkg}.forecasts")
+    main = import_module(f"{_pkg}.__main__")
+    spec = f"{__name__}:fake_forecaster"
+    forecasts.compute(_versioned_workload(), tmp_path, "balanced", spec, "quick", version="1")
+    args = argparse.Namespace(forecaster=spec, version="2", out=str(tmp_path))
+    with pytest.raises(SystemExit, match="version 1, not 2"):
+        main.cmd_forecast(args)
+
+
+def test_compare_refuses_an_out_with_two_versions_before_scoring(tmp_path):
+    import argparse
+
+    forecasts = import_module(f"{_pkg}.forecasts")
+    main = import_module(f"{_pkg}.__main__")
+    spec = f"{__name__}:fake_forecaster"
+    w = _versioned_workload()
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick", version="1")
+    other = _wl.Workload(**{**w.__dict__, "name": "svc2"})
+    forecasts.compute(other, tmp_path, "balanced", spec, "quick")
+    args = argparse.Namespace(baselines_only=False, out=str(tmp_path))
+    with pytest.raises(SystemExit, match="different forecaster versions"):
+        main.cmd_compare(args)
+    assert not (tmp_path / "compare.csv").exists()
+
+
+def test_compare_refuses_modes_from_different_versions(tmp_path):
+    forecasts = import_module(f"{_pkg}.forecasts")
+    w, spec = _versioned_workload(2 * 1440), f"{__name__}:fake_forecaster"
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick", version="1")
+    forecasts.compute(w, tmp_path, "assurance_optimized", spec, "quick", version="2")
+    with pytest.raises(ValueError, match="different forecaster versions"):
+        import_module(f"{_pkg}.comparisons").compare(w, tmp_path)
+
+
+def test_forecasts_without_a_sidecar_count_as_no_version(tmp_path):
+    forecasts = import_module(f"{_pkg}.forecasts")
+    spec = f"{__name__}:fake_forecaster"
+    w = _versioned_workload()
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+    forecasts.cache_path(tmp_path, "svc", "balanced").with_suffix(".json").unlink()
+    other = _wl.Workload(**{**w.__dict__, "name": "svc2"})
+    forecasts.compute(other, tmp_path, "balanced", spec, "quick", version="1")
+    assert forecasts.stored_versions(tmp_path) == {None, "1"}
+    with pytest.raises(ValueError, match="no forecaster_version"):
+        forecasts.compute(w, tmp_path, "balanced", spec, "quick", version="1")
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick")  # reused without a version
+
+
+def test_an_interrupted_unpack_leaves_no_forecast_to_reuse(tmp_path, monkeypatch):
+    forecasts = import_module(f"{_pkg}.forecasts")
+    w, spec = _versioned_workload(), f"{__name__}:fake_forecaster"
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick", version="1")
+    df = pd.read_parquet(forecasts.cache_path(tmp_path, "svc", "balanced")).assign(
+        workload="svc", mode="balanced", usage_fingerprint=forecasts.fingerprint(w), forecaster_version="2"
+    )
+    df.to_parquet(tmp_path / "set.parquet")
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        forecasts.unpack(tmp_path / "set.parquet", tmp_path)
+    assert forecasts.cached(tmp_path, "svc", "balanced") is None  # recomputed, never reused as version 2
+
+
 # --- savings-preview exports --------------------------------------------------
 
 _sp = import_module(f"{_pkg}.savings_preview")
