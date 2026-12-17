@@ -1,6 +1,7 @@
 """Unit tests: uv run --with pytest python -m pytest experiments/10_reliability_benchmark"""
 
 import json
+from functools import partial
 from importlib import import_module
 
 import numpy as np
@@ -404,3 +405,225 @@ def test_fingerprint_sees_order_and_matches_missing_metrics():
     nan = [np.nan] * 3
     assert not forecasts.same_usage(fp([1.0, 2.0, 4.0], nan), fp([4.0, 2.0, 1.0], nan))
     assert forecasts.same_usage(fp([1.0, 2.0, 4.0], nan), fp([1.0, 2.0, 4.0], nan))
+
+
+# --- savings-preview exports --------------------------------------------------
+
+_sp = import_module(f"{_pkg}.savings_preview")
+T0 = 1_789_516_800  # unix seconds
+
+
+def _attr(k, v):
+    if isinstance(v, list):
+        return {"key": k, "value": {"arrayValue": {"values": [{"stringValue": x} for x in v]}}}
+    if isinstance(v, int):
+        return {"key": k, "value": {"intValue": str(v)}}
+    return {"key": k, "value": {"stringValue": v}}
+
+
+def _metric(name, values, step, start=0, kind="sum"):
+    pts = [
+        {"timeUnixNano": str((T0 + (start + i) * step) * 10**9), "asDouble": float(v)}
+        for i, v in enumerate(values)
+        if v is not None
+    ]
+    return {"name": name, kind: {"dataPoints": pts}}
+
+
+def _export(path, containers, replicas=2, step=60, version="1.0.0", extra=None):
+    """One deployment `api` with the given containers: name -> (metrics, held)."""
+    base = {"k8s.cluster.name": "c", "thoras.source": "prometheus", "thoras.step_seconds": step}
+    base |= {"k8s.namespace.name": "ns", "k8s.deployment.name": "api"} | (extra or {})
+    scope = {"name": "thoras.savings_preview", "version": version}
+    n = max(
+        len(m["gauge" if "gauge" in m else "sum"]["dataPoints"]) for ms, _ in containers.values() for m in ms
+    )
+    res = [
+        {
+            "resource": {"attributes": [_attr(k, v) for k, v in base.items()]},
+            "scopeMetrics": [
+                {"scope": scope, "metrics": [_metric("k8s.deployment.pod.desired", [replicas] * n, step)]}
+            ],
+        }
+    ]
+    for name, (metrics, held) in containers.items():
+        attrs = base | {"k8s.container.name": name} | ({"thoras.held_metrics": held} if held else {})
+        res.append(
+            {
+                "resource": {"attributes": [_attr(k, v) for k, v in attrs.items()]},
+                "scopeMetrics": [{"scope": scope, "metrics": metrics}],
+            }
+        )
+    path.write_text(json.dumps({"resourceMetrics": res}))
+    return path
+
+
+def _container(cpu, mem, cpu_req, mem_req, step=60, cpu_lim=None):
+    ms = [
+        _metric("container.cpu.usage", cpu, step, kind="gauge"),
+        _metric("container.memory.working_set", mem, step),
+        _metric("k8s.container.cpu.request.desired", cpu_req, step),
+        _metric("k8s.container.memory.request.desired", mem_req, step),
+    ]
+    if cpu_lim is not None:
+        ms.append(_metric("k8s.container.cpu.limit.desired", cpu_lim, step))
+    return ms
+
+
+@pytest.fixture
+def short_runs(monkeypatch):
+    """Lets the hand-built exports below, minutes long, past the one-day minimum."""
+    for fn in ("read", "extract"):
+        monkeypatch.setattr(_sp, fn, partial(getattr(_sp, fn), min_days=0))
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_export_loads_as_a_dataset(tmp_path):
+    n = 120
+    cpu = [0.2 if i != 50 else None for i in range(n)]  # one-minute gap
+    f = _export(
+        tmp_path / "x.otlp.json",
+        {"app": (_container(cpu, [1e8] * n, [0.5] * n, [2e8] * n, cpu_lim=[1.0] * n), None)},
+        replicas=3,
+    )
+    count, skipped = _sp.extract(f, tmp_path / "out", "sp")
+    assert (count, skipped) == (1, [])
+    src = str(tmp_path / "out" / "usage" / "sp.parquet")
+    name = "c/ns/deployment/api/app"
+    assert _wl.names(src) == [name]
+    w = _wl.load(src, name)
+    assert (w.cpu_request, w.memory_request, w.cpu_limit, w.memory_limit) == (0.5, 2e8, 1.0, None)
+    assert (w.replicas, w.resolution_min, w.n) == (3.0, 1, n)
+    assert np.isnan(w.cpu[50]) and w.cpu[51] == 0.2  # a gap is a minute the container did not run
+    table = pd.read_parquet(tmp_path / "out" / "workloads" / "sp.parquet")
+    assert table.gap_pct.iloc[0] == pytest.approx(1 / n)
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_held_requests_hold_until_the_next_point(tmp_path):
+    n = 100
+    held_req = [1.0] + [None] * 29 + [0.25] + [None] * 68 + [0.25]  # changes at minute 30
+    f = _export(
+        tmp_path / "x.otlp.json",
+        {
+            "app": (
+                _container([0.1] * n, [1e8] * n, held_req, [2e8] + [None] * 98 + [2e8]),
+                [
+                    "k8s.container.cpu.request.desired",
+                    "k8s.container.memory.request.desired",
+                ],
+            )
+        },
+    )
+    rows, _ = _sp.read(f)
+    assert rows[0]["cpu_request"] == 0.25  # held longest: 30 minutes at 1.0, 70 at 0.25
+    assert rows[0]["memory_request"] == 2e8
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_polls_average_to_one_minute(tmp_path):
+    cpu = [
+        0.1 * (m + 1) + d for m in range(10) for d in (-0.02, 0.02, -0.02, 0.02)
+    ]  # 15 s readings; minute m averages 0.1 (m + 1)
+    f = _export(
+        tmp_path / "x.otlp.json",
+        {"app": (_container(cpu, [1e8] * 40, [0.5] * 40, [2e8] * 40, step=15), None)},
+        step=15,
+    )
+    rows, skipped = _sp.read(f)
+    assert skipped == []
+    u = rows[0]["usage"]
+    assert len(u) == 10 and np.allclose(u.cpu, [0.1 * (m + 1) for m in range(10)])
+    assert rows[0]["resolution_min"] == 1
+
+
+def test_savings_preview_refuses_compact_files_and_other_versions(tmp_path):
+    c = {"app": (_container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4, step=900), None)}
+    compact = _export(tmp_path / "c.json", c, step=900, extra={"thoras.source_step_seconds": 60})
+    with pytest.raises(ValueError, match="compact"):
+        _sp.read(compact)
+    with pytest.raises(ValueError, match="contract version"):
+        _sp.read(_export(tmp_path / "v.json", c, version="2.0.0"))
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_skips_containers_without_usage(tmp_path):
+    ms = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4)[1:]  # no CPU usage
+    f = _export(
+        tmp_path / "x.json",
+        {"init": (ms, None), "app": (_container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4), None)},
+    )
+    rows, skipped = _sp.read(f)
+    assert [r["workload"] for r in rows] == ["c/ns/deployment/api/app"]
+    assert skipped == [("c/ns/deployment/api/init", "missing container.cpu.usage")]
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_takes_step_peaks_and_reports_what_it_skips(tmp_path):
+    ms = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4, step=300)
+    ms.append(_metric("thoras.container.cpu.usage.max", [0.4] * 4, 300, kind="gauge"))
+    f = _export(tmp_path / "x.json", {"app": (ms, None)}, step=300)
+    rows, _ = _sp.read(f)
+    u = rows[0]["usage"]
+    assert len(u) == 20 and (u.cpu == 0.4).all() and (u.memory == 1e8).all()
+    assert rows[0]["resolution_min"] == 5
+
+    data = json.loads(f.read_text())
+    data["resourceMetrics"] = data["resourceMetrics"][1:]  # no workload resource: no replica count
+    data["resourceMetrics"].append(
+        {
+            "resource": {
+                "attributes": [_attr("k8s.cluster.name", "d"), _attr("thoras.cluster.error", "expired")]
+            },
+            "scopeMetrics": [
+                {"scope": {"name": "thoras.savings_preview", "version": "1.4.0"}, "metrics": []}
+            ],
+        }
+    )
+    f.write_text(json.dumps(data))
+    rows, skipped = _sp.read(f)
+    assert rows == []
+    assert skipped == [
+        ("d", "cluster not read: expired"),
+        ("c/ns/deployment/api/app", "no replica count (k8s.deployment.pod.desired)"),
+    ]
+
+
+def test_savings_preview_skips_short_and_mostly_stopped_containers(tmp_path, monkeypatch):
+    c = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4)
+    _, skipped = _sp.read(_export(tmp_path / "a.json", {"app": (c, None)}))
+    assert skipped == [("c/ns/deployment/api/app", "under 1d of usage")]
+    monkeypatch.setattr(_sp, "read", partial(_sp.read, min_days=0))
+    cpu = [None if i % 10 == 5 else 0.1 for i in range(100)]  # stopped one minute in ten
+    c = _container(cpu, [1e8] * 100, [0.5] * 100, [2e8] * 100)
+    _, skipped = _sp.read(_export(tmp_path / "b.json", {"app": (c, None)}))
+    assert skipped == [("c/ns/deployment/api/app", "not running for 10% of its window")]
+    c = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4)
+    _, skipped = _sp.read(_export(tmp_path / "z.json", {"app": (c, None)}, replicas=0))
+    assert skipped == [("c/ns/deployment/api/app", "zero replicas")]
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_takes_requests_held_longest_and_drops_brief_limits(tmp_path):
+    n = 100
+    req = [1.0] * 40 + [0.25] * 60  # median 0.625, a value never set
+    lim = [None] * 95 + [4.0] * 5  # set for the last 5 minutes only
+    c = _container([0.1] * n, [1e8] * n, req, [2e8] * n, cpu_lim=lim)
+    rows, _ = _sp.read(_export(tmp_path / "x.json", {"app": (c, None)}))
+    assert rows[0]["cpu_request"] == 0.25 and rows[0]["cpu_limit"] is None
+    c = _container([0.1] * n, [1e8] * n, [0.25] * 50 + [1.0] * 50, [2e8] * n)
+    rows, _ = _sp.read(_export(tmp_path / "t.json", {"app": (c, None)}))
+    assert rows[0]["cpu_request"] == 1.0  # a tie goes to the later value
+
+
+def test_savings_preview_with_nothing_readable_writes_nothing(tmp_path, capsys):
+    import argparse
+
+    main = import_module(f"{_pkg}.__main__")
+    c = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4)
+    f = _export(tmp_path / "x.json", {"app": (c, None)})
+    args = argparse.Namespace(file=f, out=tmp_path / "out", name="sp", min_days=1.0)
+    with pytest.raises(SystemExit, match="no container could be read"):
+        main.cmd_extract_savings_preview(args)
+    assert "c/ns/deployment/api/app: skipped (under 1d of usage)" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists()
