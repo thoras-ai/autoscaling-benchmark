@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import alibaba, comparisons, forecasts, scenarios, tuning, workloads
+from . import alibaba, comparisons, forecasts, savings_preview, scenarios, tuning, workloads
 from .scoring import head_to_head, summarize, table, to_markdown
 
 
@@ -93,6 +93,22 @@ def cmd_extract_alibaba(args):
         args.max_rows,
         args.slot_min,
     )
+
+
+def _days(text: str) -> float:
+    v = float(text)
+    if not v >= 0:  # also refuses NaN
+        raise argparse.ArgumentTypeError(f"not a number of days: {text}")
+    return v
+
+
+def cmd_extract_savings_preview(args):
+    n, skipped = savings_preview.extract(args.file.expanduser(), args.out, args.name, min_days=args.min_days)
+    for name, reason in skipped:
+        print(f"{name}: skipped ({reason})")
+    if not n:
+        raise SystemExit(f"{args.file}: no container could be read")
+    print(f"{n} workloads; score with --data {args.out / 'usage' / (args.name + '.parquet')}")
 
 
 def cmd_extract_alibaba_2022(args):
@@ -217,6 +233,15 @@ def main() -> None:
     )
     g.add_argument("--out", required=True, type=Path)
     g.set_defaults(fn=lambda a: alibaba.extract_google_2019(a.trace_dir.expanduser(), a.out))
+
+    sp = sub.add_parser(
+        "extract-savings-preview", help="Convert a savings-preview export (savings-preview.otlp.json)"
+    )
+    sp.add_argument("--file", required=True, type=Path, help="The full-resolution file, not the compact one")
+    sp.add_argument("--out", required=True, type=Path)
+    sp.add_argument("--name", default="savings-preview", help="Name of the dataset files")
+    sp.add_argument("--min-days", type=_days, default=1.0, help="Skip containers with less usage than this")
+    sp.set_defaults(fn=cmd_extract_savings_preview)
 
     def common(p):
         p.add_argument("--data", required=True, help="Directory written by an extract-* command")
