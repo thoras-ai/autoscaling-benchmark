@@ -73,6 +73,15 @@ def _run(command: str, args: argparse.Namespace, opts: dict) -> tuple[pd.DataFra
     return df, skipped
 
 
+def _kills(recorded: pd.Series) -> str:
+    """Recorded OOM kills across workloads, saying how many had no kill counts."""
+    missing = int(recorded.isna().sum())
+    if missing == len(recorded):
+        return "OOM kills not recorded"
+    text = f"{recorded.sum():g} OOM kills"
+    return text + (f" ({missing} workloads without kill counts)" if missing else "")
+
+
 def _write_summary(out: Path, command: str, text: str) -> None:
     (Path(out) / f"{command}.md").write_text(text)
     print(text)
@@ -157,10 +166,19 @@ def cmd_compare(args):
         text += to_markdown(summary, title)
         for p in ("thoras", "thoras_tuned", *(f"thoras_{n}" for n in tuning.PROFILES)):
             if p in set(grp.policy):
-                for other in (managed[cloud], "native_vpa"):
+                others = (managed[cloud], "native_vpa", "requests_as_recorded")
+                for other in (o for o in others if o in set(grp.policy)):
                     text += "\n" + table(head_to_head(grp, p, other)) + "\n"
     window = f"days {args.tune_days:g} on" if args.tune_days else "all days"
     text += f"\n{df.workload.nunique()} workloads scored ({window}), {len(skipped)} skipped.\n"
+    if "cpu_capped_pct" in df:
+        per = df.drop_duplicates("workload")
+        capped = (per.cpu_capped_pct > 0.01).sum()
+        text += (
+            f"Recorded: {_kills(per.recorded_oom_kills)}; {capped} workloads with CPU at 95% or "
+            "more of the recorded limit in over 1% of minutes, where demand may have exceeded the usage "
+            "every policy is scored against.\n"
+        )
     _write_summary(args.out, "compare", text)
 
 

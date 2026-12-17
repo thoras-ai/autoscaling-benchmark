@@ -71,7 +71,12 @@ def score(
 
     shortfall = np.maximum(c - alloc.cpu, 0.0) * alloc.replicas
     demand = c * alloc.replicas
-    throttled = valid_c & (c > alloc.cpu * cpu_limit_ratio) if cpu_limit_ratio else np.zeros(len(c), bool)
+    if alloc.cpu_limit is not None:
+        throttled = valid_c & (c > alloc.cpu_limit)  # NaN limit: none set
+    elif cpu_limit_ratio:
+        throttled = valid_c & (c > alloc.cpu * cpu_limit_ratio)
+    else:
+        throttled = np.zeros(len(c), bool)
     if alloc.memory_limit is not None:
         oom = valid_m & (m > alloc.memory_limit)
     elif mem_limit_ratio:
@@ -124,9 +129,11 @@ def summarize(rows: pd.DataFrame, by: list[str], baseline: dict | None = None) -
     out = pd.DataFrame(
         {
             "workloads": g["workload"].nunique(),
-            "oom_kills": g["oom_kills"].sum(),
-            "workloads_with_oom": g["oom_kills"].apply(lambda s: int((s > 0).sum())),
-            "restarts_per_workload_day": g["restarts"].sum() / g["days"].sum(),
+            "oom_kills": g["oom_kills"].sum(min_count=1),  # NaN when no workload recorded them
+            "workloads_with_oom": g["oom_kills"].apply(
+                lambda s: (s > 0).sum() if s.notna().any() else np.nan
+            ),
+            "restarts_per_workload_day": g["restarts"].sum(min_count=1) / g["days"].sum(),
             "cpu_throttled_pct": g["cpu_throttled_pct"].mean(),
             "cpu_above_request_pct": g["cpu_above_request_pct"].mean(),
             "mem_above_request_pct": g["mem_above_request_pct"].mean(),
@@ -165,6 +172,14 @@ def table(df: pd.DataFrame) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _count(v) -> str:
+    return "not recorded" if pd.isna(v) else str(int(v))
+
+
+def _num(v) -> str:
+    return "not recorded" if pd.isna(v) else f"{v:.2f}"
+
+
 def to_markdown(summary: pd.DataFrame, title: str, label: str = "policy") -> str:
     head = (
         f"| {label} | OOM kills | Workloads with OOM | Restarts/workload-day | CPU throttled "
@@ -174,8 +189,8 @@ def to_markdown(summary: pd.DataFrame, title: str, label: str = "policy") -> str
     for _, r in summary.iterrows():
         vs = f"{r.cost_vs_baseline:+.0%}" if "cost_vs_baseline" in r and pd.notna(r.cost_vs_baseline) else ""
         lines.append(
-            f"| {r[label]} | {int(r.oom_kills)} | {int(r.workloads_with_oom)}/{int(r.workloads)} | "
-            f"{r.restarts_per_workload_day:.2f} | {r.cpu_throttled_pct:.1%} | {r.cpu_above_request_pct:.1%} | "
+            f"| {r[label]} | {_count(r.oom_kills)} | {_count(r.workloads_with_oom)}/{int(r.workloads)} | "
+            f"{_num(r.restarts_per_workload_day)} | {r.cpu_throttled_pct:.1%} | {r.cpu_above_request_pct:.1%} | "
             f"{r.mem_above_request_pct:.1%} | ${r.cost_per_year:,.0f} | {vs} |"
         )
     return "\n".join(lines) + "\n"

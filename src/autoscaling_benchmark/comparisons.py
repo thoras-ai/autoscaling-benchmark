@@ -86,7 +86,19 @@ def scored(w: Workload, alloc: P.Allocation, start: int = 0, prices: Prices | No
         w.memory_limit_ratio,
         prices,
     )
-    return as_row(s, workload=w.name, days=(w.n - start) / MINUTES_PER_DAY, **extra)
+    row = as_row(s, workload=w.name, days=(w.n - start) / MINUTES_PER_DAY, **extra)
+    if alloc.policy == "requests_as_recorded" and w.recorded is not None:
+        # Recorded usage never exceeds the limit it ran under, so the replay cannot show
+        # its own kills or throttling: take them from the recording.
+        ctx = recorded_context(w, start)
+        kills = ctx["recorded_oom_kills"]  # NaN when the export has no kill counts
+        row |= {
+            "oom_kills": kills,
+            "restarts": kills + s.evictions,
+            "cpu_throttled_pct": ctx["cpu_capped_pct"],
+            "oom_minutes": float("nan"),  # not recorded
+        }
+    return row
 
 
 def _slice(a: P.Allocation, start: int) -> P.Allocation:
@@ -101,6 +113,7 @@ def _slice(a: P.Allocation, start: int) -> P.Allocation:
         resizes=[t - start for t in a.resizes if t >= start],
         cpu_per_pod_usage=None if a.cpu_per_pod_usage is None else a.cpu_per_pod_usage[start:],
         memory_limit=None if a.memory_limit is None else a.memory_limit[start:],
+        cpu_limit=None if a.cpu_limit is None else a.cpu_limit[start:],
     )
 
 
@@ -123,6 +136,25 @@ def _forecasts(w: Workload, out: Path, mode: str, required: bool = True) -> dict
     if required:
         raise Skip("no forecast" if fc is None else "too little data to forecast")
     return None
+
+
+CAPPED_SHARE = 0.95  # CPU at this share of the recorded limit counts as capped
+
+
+def recorded_context(w: Workload, start: int = 0) -> dict:
+    """What the recording itself says over the scored minutes: OOM kills the
+    cluster had, and the share of minutes with CPU at its recorded limit. In
+    those minutes the recorded usage is what the limit allowed, so demand may
+    have been higher than any policy here is scored against."""
+    rec = w.recorded.iloc[start:]
+    cpu = w.cpu[start:]
+    limit = w.recorded["cpu_limit"].ffill().iloc[start:].to_numpy(dtype=float)  # as the replay holds it
+    valid = ~np.isnan(cpu) & ~np.isnan(limit)
+    capped = valid & (cpu >= CAPPED_SHARE * np.where(valid, limit, np.inf))
+    return {
+        "recorded_oom_kills": float(rec["oom_kills"].sum(min_count=1)),
+        "cpu_capped_pct": float(capped.sum() / max((~np.isnan(cpu)).sum(), 1)),
+    }
 
 
 def _rebuffer(pred: pd.DataFrame, buffer: float, floor: float = 0.0) -> pd.DataFrame:
@@ -152,6 +184,9 @@ def compare(
     base = {a.policy: a for a in baselines(w)}
     portable = [base["native_vpa"], base["hpa_cpu"], base["requests_as_set"]]
     extra: dict = {}
+    if w.recorded is not None:
+        portable.append(P.requests_as_recorded(w.recorded, w.cpu_request, w.memory_request, w.replica_series))
+        extra |= recorded_context(w, start)
     if not baselines_only:
         fc = _forecasts(w, out, "balanced")
         versions = {
