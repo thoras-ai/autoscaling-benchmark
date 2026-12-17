@@ -19,6 +19,7 @@ B="uv run python -m autoscaling_benchmark"
 # 1. data: extract the selected services from a trace
 $B extract-alibaba     --trace-dir ~/alibaba-trace-v2018 --out data/alibaba-2018 --apps 40
 $B extract-google-2019 --trace-dir traces/google-2019 --out data/google-2019   # see traces/google-2019
+$B extract-savings-preview --file savings-preview.otlp.json --out data/my-cluster  # see Your own cluster
 
 # 2. Thoras forecasts from the dataset
 $B unpack-forecasts DATASET/forecasts/alibaba-2018/growth.parquet --out DIR
@@ -84,6 +85,34 @@ Services are a seeded random sample of those with at least 4 replicas running
 for the whole trace (Google: production tier, priority 120-359). Usage is
 the mean across a service's pods. Google's 2019 data is pulled from BigQuery
 with the queries in `traces/google-2019/`.
+
+### Your own cluster
+
+[savings-preview](https://github.com/thoras-ai/savings-preview) reads 14
+days of per-container usage, requests and limits from a cluster's
+Prometheus-compatible store (or Datadog, or by polling metrics-server) with
+read-only access, and writes `savings-preview.otlp.json`:
+
+```bash
+savings-preview check --context my-cluster
+savings-preview --context my-cluster
+$B extract-savings-preview --file savings-preview.otlp.json --out data/my-cluster
+$B compare --data data/my-cluster/usage/savings-preview.parquet --out DIR --tune-days 3 --baselines-only
+```
+
+Use the full-resolution file, not `savings-preview.compact.otlp.json` or the
+zip: those hold 15-minute steps. The file is read whole into memory, about
+6 GB per 1,000 containers for 14 days at 1-minute steps. Each container of a
+deployment or statefulset is a workload, named
+`cluster/namespace/kind/name/container`. Requests, limits and replicas are
+their median over the minutes the container ran. Over steps longer than a
+minute, usage is the step's peak where the export has it. A step without both
+CPU and memory usage means the container was not running; it stays empty and
+is counted in the workload table's `gap_pct`. Readings more often than once a
+minute are averaged per minute. Containers with no request set, no replica
+count or mixed steps (`thoras.step_spans`) are skipped and listed with the
+reason, as are clusters savings-preview could not read. Leave out `--scenario` to replay the usage as
+recorded. Thoras forecasts for the workloads come from Thoras.
 
 ## Scenarios (`--scenario`)
 
