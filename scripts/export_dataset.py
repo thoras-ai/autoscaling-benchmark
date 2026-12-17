@@ -84,6 +84,7 @@ def _forecasts(run: Path, trace: str, source: str, scenario: str) -> pd.DataFram
                 )
             )
     df = pd.concat(frames, ignore_index=True)
+    df["forecaster_version"] = df["forecaster_version"].astype("string")
     lead = ["trace", "scenario", "workload", "mode", "metric"]
     return df[lead + [c for c in df.columns if c not in lead]]
 

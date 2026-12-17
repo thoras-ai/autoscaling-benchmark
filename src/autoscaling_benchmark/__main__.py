@@ -102,12 +102,23 @@ def cmd_extract_alibaba_2022(args):
 
 
 def cmd_forecast(args):
+    version = forecasts.forecaster_version(args.forecaster, args.version)
+    other = forecasts.stored_versions(Path(args.out)) - {version}
+    if other:
+        raise SystemExit(
+            f"{args.out} holds forecasts from forecaster version {', '.join(sorted(map(str, other)))}, "
+            f"not {version}; use another --out"
+        )
     opts = {"modes": args.modes.split(","), "forecaster": args.forecaster, "schedule": args.schedule}
-    opts |= {"horizon_min": args.horizon_min, "every_min": args.every_min, "version": args.version}
+    opts |= {"horizon_min": args.horizon_min, "every_min": args.every_min, "version": version}
     _run("forecast", args, opts)
 
 
 def cmd_compare(args):
+    versions = set() if args.baselines_only else forecasts.stored_versions(Path(args.out))
+    if len(versions) > 1:
+        found = ", ".join(sorted(map(str, versions)))
+        raise SystemExit(f"{args.out} holds forecasts from different forecaster versions ({found})")
     df, skipped = _run(
         "compare",
         args,

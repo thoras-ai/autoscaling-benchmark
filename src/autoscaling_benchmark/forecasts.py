@@ -82,8 +82,6 @@ def check(out: Path, w: Workload, mode: str, **settings) -> None:
         return
     recorded = json.loads(meta.read_text())
     want = {"usage": fingerprint(w), **settings}
-    if "forecaster_version" not in recorded:  # stored before versions were recorded
-        want.pop("forecaster_version", None)
     diff = {
         k: (recorded.get(k), v)
         for k, v in want.items()
@@ -141,11 +139,21 @@ def unpack(file: Path, out: Path) -> int:
     return n
 
 
-def forecaster_version(spec: str) -> str | None:
-    """The forecaster module's `VERSION`, recorded with every forecast it makes
-    so results name the model version they came from."""
-    v = getattr(import_module(spec.partition(":")[0]), "VERSION", None)
-    return None if v is None else str(v)
+def forecaster_version(spec: str, version: str | None = None) -> str | None:
+    """`version`, or else the forecaster module's `VERSION`: recorded with
+    every forecast so results name the model version they came from."""
+    if version is None or version == "":
+        version = getattr(import_module(spec.partition(":")[0]), "VERSION", None)
+    return None if version is None or version == "" else str(version)
+
+
+def stored_versions(out: Path) -> set:
+    """The forecaster versions of the forecasts stored under `out` (None for
+    ones recorded without a version)."""
+    return {
+        json.loads(meta.read_text()).get("forecaster_version")
+        for meta in (Path(out) / "forecasts").glob("*.json")
+    }
 
 
 def load_forecaster(spec: str) -> Callable:
@@ -166,12 +174,11 @@ def compute(
     version: str | None = None,
 ) -> dict:
     """Forecast both metrics, store them, and return them. Reuses stored ones,
-    and refuses ones recorded with another forecaster version. `version`
-    defaults to the forecaster module's `VERSION`."""
+    and refuses ones recorded with another forecaster version (a forecast
+    stored without one counts as version None). `version` defaults to the
+    forecaster module's `VERSION`."""
     settings = {"schedule": schedule, "horizon_min": horizon_min, "every_min": every_min}
-    version = version or forecaster_version(forecaster)
-    if version:
-        settings["forecaster_version"] = version
+    settings["forecaster_version"] = forecaster_version(forecaster, version)
     hit = cached(out, w.name, mode)
     if hit is not None:
         check(out, w, mode, **settings)

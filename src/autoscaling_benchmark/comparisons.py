@@ -154,7 +154,14 @@ def compare(
     extra: dict = {}
     if not baselines_only:
         fc = _forecasts(w, out, "balanced")
-        extra["forecaster_version"] = forecasts.settings(out, w.name, "balanced").get("forecaster_version")
+        versions = {
+            forecasts.settings(out, w.name, m).get("forecaster_version")
+            for m in forecasts.MODES
+            if forecasts.cache_path(out, w.name, m).exists()
+        }
+        if len(versions) > 1:
+            raise ValueError(f"{w.name}: modes forecast by different forecaster versions {versions}")
+        extra["forecaster_version"] = versions.pop()
         portable.insert(0, thoras(w, fc["cpu"].predictions, fc["memory"].predictions))
         if start:
             profiles = tuning.PROFILES if tuning_rule == "replay" else {"tuned": None}
