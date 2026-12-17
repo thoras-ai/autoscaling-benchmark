@@ -502,3 +502,21 @@ def test_forecasts_without_a_sidecar_count_as_no_version(tmp_path):
     with pytest.raises(ValueError, match="no forecaster_version"):
         forecasts.compute(w, tmp_path, "balanced", spec, "quick", version="1")
     forecasts.compute(w, tmp_path, "balanced", spec, "quick")  # reused without a version
+
+
+def test_an_interrupted_unpack_leaves_no_forecast_to_reuse(tmp_path, monkeypatch):
+    forecasts = import_module(f"{_pkg}.forecasts")
+    w, spec = _versioned_workload(), f"{__name__}:fake_forecaster"
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick", version="1")
+    df = pd.read_parquet(forecasts.cache_path(tmp_path, "svc", "balanced")).assign(
+        workload="svc", mode="balanced", usage_fingerprint=forecasts.fingerprint(w), forecaster_version="2"
+    )
+    df.to_parquet(tmp_path / "set.parquet")
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        forecasts.unpack(tmp_path / "set.parquet", tmp_path)
+    assert forecasts.cached(tmp_path, "svc", "balanced") is None  # recomputed, never reused as version 2

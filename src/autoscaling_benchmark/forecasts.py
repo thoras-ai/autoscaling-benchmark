@@ -137,12 +137,18 @@ def unpack(file: Path, out: Path) -> int:
     for (name, mode), g in df.groupby(["workload", "mode"], sort=False):
         path = cache_path(out, name, mode)
         path.parent.mkdir(parents=True, exist_ok=True)
-        g[["metric", *[c for c in COLUMNS if c in g]]].to_parquet(path, index=False)
         first = g.iloc[0]
         keys = ("schedule", "horizon_min", "every_min", "forecaster_version")
         settings = {k: first[k] for k in keys if pd.notna(first.get(k))}
         settings = {k: (int(v) if k in ("horizon_min", "every_min") else v) for k, v in settings.items()}
-        path.with_suffix(".json").write_text(json.dumps({"usage": first["usage_fingerprint"], **settings}))
+        # Drop the old forecast, then write the sidecar, then the new forecast: an
+        # interrupted unpack never leaves a forecast beside another one's sidecar.
+        path.unlink(missing_ok=True)
+        meta, tmp = path.with_suffix(".json"), path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"usage": first["usage_fingerprint"], **settings}))
+        os.replace(tmp, meta)
+        g[["metric", *[c for c in COLUMNS if c in g]]].to_parquet(tmp, index=False)
+        os.replace(tmp, path)
         n += 1
     return n
 
