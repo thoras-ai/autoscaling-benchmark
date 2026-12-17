@@ -32,6 +32,10 @@ class Workload:
     # A reading at minute t summarizes [t, t + resolution_min), so a decision
     # that uses it can apply no earlier than t + resolution_min.
     resolution_min: int = 1
+    # What the cluster ran, per minute on the usage index (savings-preview
+    # exports only): cpu_request, memory_request, cpu_limit, memory_limit,
+    # replicas, oom_kills. NaN where not known.
+    recorded: pd.DataFrame | None = None
 
     @property
     def n(self) -> int:
@@ -90,10 +94,12 @@ def names(source: str) -> list[str]:
 
 def _load_dataset(source: str, name: str) -> tuple[pd.DataFrame, dict]:
     table, usage = _dataset(source)
-    u = usage[usage.workload == name].set_index("timestamp")[["cpu", "memory"]]
+    u = usage[usage.workload == name].set_index("timestamp")
+    rec = [c for c in u.columns if c.startswith("recorded_")]
+    recorded = u[rec].rename(columns=lambda c: c.removeprefix("recorded_")) if rec else None
     row = table.loc[name]
     ctx = {k: (None if pd.isna(v) else v) for k, v in row.items()}
-    return u, ctx | {"slot_min": row["resolution_min"]}
+    return u[["cpu", "memory"]], ctx | {"slot_min": row["resolution_min"], "recorded": recorded}
 
 
 def load(source: str, name: str) -> Workload | None:
@@ -109,4 +115,5 @@ def load(source: str, name: str) -> Workload | None:
         memory_limit=float(ctx["memory_limit"]) if ctx.get("memory_limit") else None,
         replicas=float(ctx.get("replicas") or 1.0),
         resolution_min=int(ctx.get("slot_min") or 1),
+        recorded=ctx.get("recorded"),
     )

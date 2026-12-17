@@ -21,6 +21,12 @@ Containers with under `min_days` of usage (default one), or not running for over
 window, are skipped, since every policy is charged for every minute. Readings
 more often than once a minute, as from polling metrics-server, are averaged
 per minute.
+
+The usage file also keeps what the cluster actually ran, minute by minute:
+`recorded_cpu_request`, `recorded_memory_request`, `recorded_cpu_limit`,
+`recorded_memory_limit`, `recorded_replicas` and `recorded_oom_kills`. When
+another autoscaler manages the requests, these are its decisions, which the
+`requests_as_recorded` policy replays.
 """
 
 from __future__ import annotations
@@ -42,6 +48,8 @@ LEVELS = {
     "cpu_limit": "k8s.container.cpu.limit.desired",
     "memory_limit": "k8s.container.memory.limit.desired",
 }
+OOM_KILLS = "thoras.container.oom_kills"
+RECORDED = [*LEVELS, "replicas", "oom_kills"]  # usage columns `recorded_<name>`, per minute
 REPLICAS = {"deployment": "k8s.deployment.pod.desired", "statefulset": "k8s.statefulset.pod.desired"}
 
 
@@ -140,6 +148,7 @@ def read(path: Path, min_days: float = 1.0) -> tuple[list[dict], list[tuple[str,
         if missing:
             skipped.append((name, f"missing {', '.join(missing)}"))
             continue
+        source_step = pd.Timedelta(seconds=step_s)
         step_s = max(step_s, 60)
         step = pd.Timedelta(seconds=step_s)
         # Over steps longer than a minute, the step's peak where the export has it, as the
@@ -195,6 +204,16 @@ def read(path: Path, min_days: float = 1.0) -> tuple[list[dict], list[tuple[str,
         minute = pd.date_range(grid[0], grid[-1] + step - pd.Timedelta(minutes=1), freq="1min")
         u = usage.reindex(grid).reindex(minute, method="ffill", limit=step_min - 1)  # gaps: not running
         u.index.name = "timestamp"
+        for k, s in (levels | {"replicas": rep}).items():
+            u[f"recorded_{k}"] = (
+                np.nan if s is None else s.reindex(minute, method="ffill", limit=step_min - 1)
+            )
+        u["recorded_oom_kills"] = 0.0
+        if OOM_KILLS in metrics:  # a point counts the kills in the step that ends at it
+            kills = _points(metrics[OOM_KILLS])
+            at = (kills.index - source_step).floor("1min")
+            kills = kills.groupby(at).sum()  # kills in steps outside the usage are dropped
+            u["recorded_oom_kills"] = kills.reindex(minute).fillna(0.0)
         rows.append(
             {
                 "workload": name,
@@ -220,7 +239,7 @@ def extract(path: Path, out: Path, name: str, min_days: float = 1.0) -> tuple[in
     table = pd.DataFrame([{k: v for k, v in r.items() if k != "usage"} for r in rows]).assign(trace=name)
     usage = pd.concat(
         [r["usage"].reset_index().assign(trace=name, workload=r["workload"]) for r in rows], ignore_index=True
-    )[["trace", "workload", "timestamp", "cpu", "memory"]]
+    )[["trace", "workload", "timestamp", "cpu", "memory", *(f"recorded_{k}" for k in RECORDED)]]
     for kind, df in (("workloads", table), ("usage", usage)):
         (out / kind).mkdir(parents=True, exist_ok=True)
         df.to_parquet(out / kind / f"{name}.parquet", index=False)

@@ -149,6 +149,7 @@ def test_alibaba_load_averages_pods_on_a_minute_grid(tmp_path):
 
 _scen = import_module(f"{_pkg}.scenarios")
 _wl = import_module(f"{_pkg}.workloads")
+_cmp = import_module(f"{_pkg}.comparisons")
 
 
 def _workload(days=8):
@@ -612,3 +613,87 @@ def test_savings_preview_takes_requests_held_longest_and_drops_brief_limits(tmp_
     c = _container([0.1] * n, [1e8] * n, [0.25] * 50 + [1.0] * 50, [2e8] * n)
     rows, _ = _sp.read(_export(tmp_path / "t.json", {"app": (c, None)}))
     assert rows[0]["cpu_request"] == 1.0  # a tie goes to the later value
+
+
+def test_requests_as_recorded_replays_what_the_cluster_ran():
+    n = 6
+    rec = pd.DataFrame(
+        {
+            "cpu_request": [1.0, 1.0, 0.5, np.nan, 0.5, 0.5],
+            "memory_request": [2e8] * n,
+            "cpu_limit": [np.nan, np.nan, 0.6, 0.6, 0.6, 0.6],
+            "memory_limit": [np.nan] * n,
+            "replicas": [3.0] * n,
+            "oom_kills": [0.0] * n,
+        }
+    )
+    a = P.requests_as_recorded(rec, 0.8, 2e8, np.full(n, 1.0))
+    assert list(a.cpu) == [1.0, 1.0, 0.5, 0.5, 0.5, 0.5]  # a gap keeps the last recorded request
+    assert list(a.replicas) == [3.0] * n
+    assert a.resizes == [2]
+    assert a.memory_limit is None
+    cpu = np.array([0.7, 0.7, 0.7, 0.5, 0.7, 0.7])
+    s = score(a, cpu, np.full(n, 1e8), None, None)
+    assert s.cpu_throttled_pct == pytest.approx(3 / n)  # above 0.6 once the limit is set
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_keeps_the_recorded_series(tmp_path):
+    n = 100
+    held_req = [1.0] + [None] * 29 + [0.25] + [None] * 68 + [0.25]
+    ms = _container([0.1] * n, [1e8] * n, held_req, [2e8] * n, cpu_lim=[0.3] * n)
+    ms.append(_metric("thoras.container.oom_kills", [None] * 40 + [1] + [None] * 59, 60))
+    f = _export(tmp_path / "x.json", {"app": (ms, ["k8s.container.cpu.request.desired"])}, replicas=4)
+    _sp.extract(f, tmp_path / "out", "sp")
+    w = _wl.load(str(tmp_path / "out" / "usage" / "sp.parquet"), "c/ns/deployment/api/app")
+    r = w.recorded
+    assert list(r.columns) == [
+        "cpu_request",
+        "memory_request",
+        "cpu_limit",
+        "memory_limit",
+        "replicas",
+        "oom_kills",
+    ]
+    assert r.cpu_request.iloc[29] == 1.0 and r.cpu_request.iloc[30] == 0.25
+    assert r.memory_limit.isna().all() and (r.replicas == 4).all()
+    assert r.oom_kills.sum() == 1 and r.oom_kills.iloc[39] == 1  # the kill in the step ending at minute 40
+    rows = _cmp.compare(w, tmp_path, baselines_only=True)
+    got = {x["policy"]: x for x in rows if x["cloud"] == "aws"}
+    assert got["requests_as_recorded"]["resizes"] == 1
+    assert got["requests_as_set"]["recorded_oom_kills"] == 1
+
+
+def test_recorded_context_counts_minutes_at_the_cpu_limit():
+    n = 10
+    usage = pd.DataFrame(
+        {"cpu": [0.29] * 3 + [0.1] * 7, "memory": [1e8] * n},
+        index=pd.date_range("2026-01-01", periods=n, freq="1min"),
+    )
+    rec = pd.DataFrame(
+        {"cpu_limit": [0.3] * 5 + [np.nan] * 5, "oom_kills": [0.0] * 9 + [2.0]}, index=usage.index
+    )
+    w = _wl.Workload("svc", usage, 0.2, 2e8, 0.3, None, 1, recorded=rec)
+    assert _cmp.recorded_context(w) == {"recorded_oom_kills": 2.0, "cpu_capped_pct": 0.3}
+    assert _cmp.recorded_context(w, start=5) == {"recorded_oom_kills": 2.0, "cpu_capped_pct": 0.0}
+
+
+def test_a_scenario_drops_what_the_cluster_ran():
+    n = 5 * 1440
+    usage = pd.DataFrame(
+        {"cpu": np.full(n, 0.1), "memory": np.full(n, 1e8)},
+        index=pd.date_range("2026-01-01", periods=n, freq="1min"),
+    )
+    rec = pd.DataFrame({"cpu_request": [0.2] * n}, index=usage.index)
+    w = _wl.Workload("svc", usage, 0.2, 2e8, None, None, 1, recorded=rec)
+    assert import_module(f"{_pkg}.scenarios").apply("spikes", w).recorded is None
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_polled_oom_kills_land_in_their_minute(tmp_path):
+    ms = _container([0.1] * 20, [1e8] * 20, [0.5] * 20, [2e8] * 20, step=30)
+    ms.append(_metric("thoras.container.oom_kills", [None] * 11 + [1] + [None] * 8, 30))  # 10:05:30
+    f = _export(tmp_path / "x.json", {"app": (ms, None)}, step=30)
+    rows, _ = _sp.read(f)
+    kills = rows[0]["usage"]["recorded_oom_kills"]
+    assert kills.sum() == 1 and kills.iloc[5] == 1  # the step 10:05:00-10:05:30

@@ -71,7 +71,12 @@ def score(
 
     shortfall = np.maximum(c - alloc.cpu, 0.0) * alloc.replicas
     demand = c * alloc.replicas
-    throttled = valid_c & (c > alloc.cpu * cpu_limit_ratio) if cpu_limit_ratio else np.zeros(len(c), bool)
+    if alloc.cpu_limit is not None:
+        throttled = valid_c & (c > alloc.cpu_limit)  # NaN limit: none set
+    elif cpu_limit_ratio:
+        throttled = valid_c & (c > alloc.cpu * cpu_limit_ratio)
+    else:
+        throttled = np.zeros(len(c), bool)
     if alloc.memory_limit is not None:
         oom = valid_m & (m > alloc.memory_limit)
     elif mem_limit_ratio:

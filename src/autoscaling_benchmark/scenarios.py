@@ -91,7 +91,8 @@ def apply(name: str | None, w: Workload) -> Workload:
         return w
     if name not in SCENARIOS:
         raise ValueError(f"unknown scenario {name!r}; one of {sorted(SCENARIOS)}")
-    return SCENARIOS[name](w)
+    # What a cluster ran was decided for the recorded load, not this one.
+    return replace(SCENARIOS[name](w), recorded=None)
 
 
 def _with_cpu(w: Workload, cpu: np.ndarray) -> Workload:

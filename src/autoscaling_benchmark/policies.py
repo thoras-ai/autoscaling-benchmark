@@ -38,6 +38,8 @@ class Allocation:
     cpu_per_pod_usage: np.ndarray | None = None
     # Per-pod memory limit when the policy doesn't scale it with the request
     memory_limit: np.ndarray | None = None
+    # Per-pod CPU limit when the policy doesn't scale it with the request; NaN: none
+    cpu_limit: np.ndarray | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -52,6 +54,33 @@ def requests_as_set(n: int, cpu_request: float, memory_request: float, replicas:
         cpu=np.full(n, cpu_request),
         memory=np.full(n, memory_request),
         replicas=replicas.copy(),
+    )
+
+
+def requests_as_recorded(
+    recorded: pd.DataFrame, cpu_request: float, memory_request: float, replicas: np.ndarray
+) -> Allocation:
+    """What the cluster actually ran, minute by minute, as a savings-preview
+    export recorded it: another autoscaler's decisions, or changes made by hand.
+    A gap in the record keeps the last recorded value; before the first, the
+    median request and replica count."""
+
+    def col(name: str, fallback) -> np.ndarray:
+        s = recorded[name].ffill().to_numpy(dtype=float)
+        return np.where(np.isnan(s), fallback, s)
+
+    cpu = col("cpu_request", cpu_request)
+    memory = col("memory_request", memory_request)
+    changed = (np.diff(cpu) != 0) | (np.diff(memory) != 0)
+    limit = {k: recorded[k].to_numpy(dtype=float) for k in ("cpu_limit", "memory_limit")}
+    return Allocation(
+        policy="requests_as_recorded",
+        cpu=cpu,
+        memory=memory,
+        replicas=col("replicas", replicas),
+        resizes=list(np.flatnonzero(changed) + 1),
+        cpu_limit=limit["cpu_limit"] if not np.isnan(limit["cpu_limit"]).all() else None,
+        memory_limit=limit["memory_limit"] if not np.isnan(limit["memory_limit"]).all() else None,
     )
 
 
