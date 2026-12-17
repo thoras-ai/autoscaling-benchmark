@@ -522,7 +522,9 @@ def test_savings_preview_held_requests_hold_until_the_next_point(tmp_path):
 
 @pytest.mark.usefixtures("short_runs")
 def test_savings_preview_polls_average_to_one_minute(tmp_path):
-    cpu = [0.1, 0.3, 0.1, 0.3] * 10  # 15 s readings, 10 minutes
+    cpu = [
+        0.1 * (m + 1) + d for m in range(10) for d in (-0.02, 0.02, -0.02, 0.02)
+    ]  # 15 s readings; minute m averages 0.1 (m + 1)
     f = _export(
         tmp_path / "x.otlp.json",
         {"app": (_container(cpu, [1e8] * 40, [0.5] * 40, [2e8] * 40, step=15), None)},
@@ -531,7 +533,7 @@ def test_savings_preview_polls_average_to_one_minute(tmp_path):
     rows, skipped = _sp.read(f)
     assert skipped == []
     u = rows[0]["usage"]
-    assert len(u) == 10 and np.allclose(u.cpu, 0.2)
+    assert len(u) == 10 and np.allclose(u.cpu, [0.1 * (m + 1) for m in range(10)])
     assert rows[0]["resolution_min"] == 1
 
 
@@ -612,3 +614,16 @@ def test_savings_preview_takes_requests_held_longest_and_drops_brief_limits(tmp_
     c = _container([0.1] * n, [1e8] * n, [0.25] * 50 + [1.0] * 50, [2e8] * n)
     rows, _ = _sp.read(_export(tmp_path / "t.json", {"app": (c, None)}))
     assert rows[0]["cpu_request"] == 1.0  # a tie goes to the later value
+
+
+def test_savings_preview_with_nothing_readable_writes_nothing(tmp_path, capsys):
+    import argparse
+
+    main = import_module(f"{_pkg}.__main__")
+    c = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4)
+    f = _export(tmp_path / "x.json", {"app": (c, None)})
+    args = argparse.Namespace(file=f, out=tmp_path / "out", name="sp", min_days=1.0)
+    with pytest.raises(SystemExit, match="no container could be read"):
+        main.cmd_extract_savings_preview(args)
+    assert "c/ns/deployment/api/app: skipped (under 1d of usage)" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists()

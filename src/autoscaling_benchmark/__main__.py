@@ -106,6 +106,8 @@ def cmd_extract_savings_preview(args):
     n, skipped = savings_preview.extract(args.file.expanduser(), args.out, args.name, min_days=args.min_days)
     for name, reason in skipped:
         print(f"{name}: skipped ({reason})")
+    if not n:
+        raise SystemExit(f"{args.file}: no container could be read")
     print(f"{n} workloads; score with --data {args.out / 'usage' / (args.name + '.parquet')}")
 
 
