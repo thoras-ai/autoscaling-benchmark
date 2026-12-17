@@ -404,3 +404,36 @@ def test_fingerprint_sees_order_and_matches_missing_metrics():
     nan = [np.nan] * 3
     assert not forecasts.same_usage(fp([1.0, 2.0, 4.0], nan), fp([4.0, 2.0, 1.0], nan))
     assert forecasts.same_usage(fp([1.0, 2.0, 4.0], nan), fp([1.0, 2.0, 4.0], nan))
+
+
+def test_forecasts_record_the_forecaster_version(tmp_path, monkeypatch):
+    import sys
+
+    forecasts = import_module(f"{_pkg}.forecasts")
+    usage = pd.DataFrame(
+        {"cpu": np.linspace(0.1, 0.5, 120), "memory": np.full(120, 1e8)},
+        index=pd.date_range("2026-01-01", periods=120, freq="1min"),
+    )
+    w = _wl.Workload("svc", usage, 1.0, 2e8, None, None, 1)
+    spec = f"{__name__}:fake_forecaster"
+    monkeypatch.setattr(sys.modules[__name__], "VERSION", "5.18.0+fast", raising=False)
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+    assert forecasts.settings(tmp_path, "svc", "balanced")["forecaster_version"] == "5.18.0+fast"
+    with pytest.raises(ValueError, match="forecaster_version"):
+        forecasts.compute(w, tmp_path, "balanced", spec, "quick", version="5.19.0")
+
+
+def test_forecasts_stored_without_a_version_are_reused(tmp_path, monkeypatch):
+    import sys
+
+    forecasts = import_module(f"{_pkg}.forecasts")
+    usage = pd.DataFrame(
+        {"cpu": np.linspace(0.1, 0.5, 120), "memory": np.full(120, 1e8)},
+        index=pd.date_range("2026-01-01", periods=120, freq="1min"),
+    )
+    w = _wl.Workload("svc", usage, 1.0, 2e8, None, None, 1)
+    spec = f"{__name__}:fake_forecaster"
+    first = forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+    monkeypatch.setattr(sys.modules[__name__], "VERSION", "5.18.0", raising=False)
+    again = forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+    pd.testing.assert_frame_equal(again["cpu"].predictions, first["cpu"].predictions, check_dtype=False)

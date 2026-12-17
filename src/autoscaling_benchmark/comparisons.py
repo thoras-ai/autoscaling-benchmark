@@ -154,6 +154,7 @@ def compare(
     extra: dict = {}
     if not baselines_only:
         fc = _forecasts(w, out, "balanced")
+        extra["forecaster_version"] = forecasts.settings(out, w.name, "balanced").get("forecaster_version")
         portable.insert(0, thoras(w, fc["cpu"].predictions, fc["memory"].predictions))
         if start:
             profiles = tuning.PROFILES if tuning_rule == "replay" else {"tuned": None}
@@ -303,6 +304,7 @@ def run_one(command: str, source: str, name: str, out: str, opts: dict, scenario
                     opts["schedule"],
                     opts["horizon_min"],
                     opts["every_min"],
+                    opts.get("version"),
                 )
             rows = []
         else:

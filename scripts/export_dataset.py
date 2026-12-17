@@ -80,6 +80,7 @@ def _forecasts(run: Path, trace: str, source: str, scenario: str) -> pd.DataFram
                     schedule=recorded.get("schedule"),
                     horizon_min=recorded.get("horizon_min"),
                     every_min=recorded.get("every_min"),
+                    forecaster_version=recorded.get("forecaster_version"),
                 )
             )
     df = pd.concat(frames, ignore_index=True)

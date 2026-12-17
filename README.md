@@ -55,6 +55,11 @@ It is called as `forecast(series, metric, mode, schedule=, horizon_min=,
 every_min=)` per workload and metric, with `series` a 1-minute DataFrame with
 a `target` column, and returns the columns above except `metric`.
 
+The JSON beside each forecast also records the forecaster's version: the
+module's `VERSION`, or `--version`. `forecast` refuses an `--out` holding
+forecasts recorded with another version, and `compare` writes the version in a
+`forecaster_version` column. Forecasts stored without a version are reused.
+
 Forecasts come in two modes, `balanced` and `assurance_optimized`. The
 dataset card states the schedule the published ones were made with.
 

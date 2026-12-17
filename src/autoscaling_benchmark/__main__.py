@@ -103,7 +103,8 @@ def cmd_extract_alibaba_2022(args):
 
 def cmd_forecast(args):
     opts = {"modes": args.modes.split(","), "forecaster": args.forecaster, "schedule": args.schedule}
-    _run("forecast", args, opts | {"horizon_min": args.horizon_min, "every_min": args.every_min})
+    opts |= {"horizon_min": args.horizon_min, "every_min": args.every_min, "version": args.version}
+    _run("forecast", args, opts)
 
 
 def cmd_compare(args):
@@ -222,6 +223,9 @@ def main() -> None:
     f.add_argument("--forecaster", required=True, help="module:function to call per workload and metric")
     f.add_argument("--modes", default=",".join(forecasts.MODES))
     f.add_argument("--schedule", default="production", help="Passed to the forecaster and recorded")
+    f.add_argument(
+        "--version", default=None, help="Forecaster version to record (default: the module's VERSION)"
+    )
     f.add_argument(
         "--horizon-min", type=int, default=15, help="How far ahead each forecast looks (forecast_blocks)"
     )
