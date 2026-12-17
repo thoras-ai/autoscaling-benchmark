@@ -795,6 +795,30 @@ def test_savings_preview_keeps_the_recorded_series(tmp_path):
     assert got["requests_as_set"]["recorded_oom_kills"] == 1
 
 
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_without_kill_counts_reports_them_unrecorded(tmp_path):
+    n = 100
+    ms = {
+        "app": (_container([0.1] * n, [1e8] * n, [0.5] * n, [2e8] * n, cpu_lim=[0.3] * n), None),
+        "sidecar": (_container([0.1] * n, [1e8] * n, [0.5] * n, [2e8] * n), None),
+    }
+    _sp.extract(_export(tmp_path / "x.json", ms), tmp_path / "out", "sp")
+    data = str(tmp_path / "out" / "usage" / "sp.parquet")
+    w = _wl.load(data, "c/ns/deployment/api/app")
+    assert w.recorded.oom_kills.isna().all()
+    rows = pd.DataFrame(_cmp.compare(w, tmp_path, baselines_only=True))
+    replay = rows[(rows.policy == "requests_as_recorded") & (rows.cloud == "aws")].iloc[0]
+    assert pd.isna(replay.oom_kills) and pd.isna(replay.restarts) and pd.isna(replay.recorded_oom_kills)
+    card = _scoring.to_markdown(_scoring.summarize(rows[rows.cloud == "aws"], ["policy"]), "t")
+    assert "| requests_as_recorded | not recorded | not recorded/1 | not recorded |" in card
+    assert "| requests_as_set | 0 | 0/1 | 0.00 |" in card
+
+    ms["app"][0].append(_metric("thoras.container.oom_kills", [None] * n, 60))  # counted, none seen
+    _sp.extract(_export(tmp_path / "y.json", ms), tmp_path / "out2", "sp")
+    side = _wl.load(str(tmp_path / "out2" / "usage" / "sp.parquet"), "c/ns/deployment/api/sidecar")
+    assert (side.recorded.oom_kills == 0).all()
+
+
 def test_recorded_context_counts_minutes_at_the_cpu_limit():
     n = 10
     usage = pd.DataFrame(

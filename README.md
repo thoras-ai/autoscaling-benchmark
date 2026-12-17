@@ -138,7 +138,8 @@ container held at its CPU limit records what the limit allowed, not what it
 wanted. `compare` reports per workload the share of minutes with CPU at 95%
 or more of the recorded limit (`cpu_capped_pct`) and the OOM kills the cluster
 recorded (`recorded_oom_kills`), and counts the workloads capped in over 1% of
-minutes in its summary. A `--scenario` changes the load, so it drops
+minutes in its summary. An export without `thoras.container.oom_kills` has no
+kill counts: its replayed OOM kills and restarts read "not recorded". A `--scenario` changes the load, so it drops
 `requests_as_recorded` and these columns.
 
 ## Scenarios (`--scenario`)

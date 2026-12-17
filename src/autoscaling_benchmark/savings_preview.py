@@ -129,6 +129,7 @@ def read(path: Path, min_days: float = 1.0) -> tuple[list[dict], list[tuple[str,
             replicas[key].attrs["held"] = REPLICAS[key[2]] in a.get("thoras.held_metrics", [])
 
     rows, skipped = [], cluster_errors
+    kills_recorded = any(OOM_KILLS in m for _, _, m in containers)  # else the export has no kill counts
     for key, a, metrics in containers:
         name = "/".join([*key, a["k8s.container.name"]])
         step_s = int(a.get("thoras.step_seconds", 0))
@@ -208,7 +209,7 @@ def read(path: Path, min_days: float = 1.0) -> tuple[list[dict], list[tuple[str,
             u[f"recorded_{k}"] = (
                 np.nan if s is None else s.reindex(minute, method="ffill", limit=step_min - 1)
             )
-        u["recorded_oom_kills"] = 0.0
+        u["recorded_oom_kills"] = 0.0 if kills_recorded else np.nan
         if OOM_KILLS in metrics:  # a point counts the kills in the step that ends at it
             kills = _points(metrics[OOM_KILLS])
             at = kills.index - source_step

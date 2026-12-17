@@ -73,6 +73,15 @@ def _run(command: str, args: argparse.Namespace, opts: dict) -> tuple[pd.DataFra
     return df, skipped
 
 
+def _kills(recorded: pd.Series) -> str:
+    """Recorded OOM kills across workloads, saying how many had no kill counts."""
+    missing = int(recorded.isna().sum())
+    if missing == len(recorded):
+        return "OOM kills not recorded"
+    text = f"{recorded.sum():g} OOM kills"
+    return text + (f" ({missing} workloads without kill counts)" if missing else "")
+
+
 def _write_summary(out: Path, command: str, text: str) -> None:
     (Path(out) / f"{command}.md").write_text(text)
     print(text)
@@ -166,7 +175,7 @@ def cmd_compare(args):
         per = df.drop_duplicates("workload")
         capped = (per.cpu_capped_pct > 0.01).sum()
         text += (
-            f"Recorded: {per.recorded_oom_kills.sum():g} OOM kills; {capped} workloads with CPU at 95% or "
+            f"Recorded: {_kills(per.recorded_oom_kills)}; {capped} workloads with CPU at 95% or "
             "more of the recorded limit in over 1% of minutes, where demand may have exceeded the usage "
             "every policy is scored against.\n"
         )

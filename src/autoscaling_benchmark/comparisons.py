@@ -91,7 +91,7 @@ def scored(w: Workload, alloc: P.Allocation, start: int = 0, prices: Prices | No
         # Recorded usage never exceeds the limit it ran under, so the replay cannot show
         # its own kills or throttling: take them from the recording.
         ctx = recorded_context(w, start)
-        kills = int(ctx["recorded_oom_kills"])
+        kills = ctx["recorded_oom_kills"]  # NaN when the export has no kill counts
         row |= {
             "oom_kills": kills,
             "restarts": kills + s.evictions,
@@ -152,7 +152,7 @@ def recorded_context(w: Workload, start: int = 0) -> dict:
     valid = ~np.isnan(cpu) & ~np.isnan(limit)
     capped = valid & (cpu >= CAPPED_SHARE * np.where(valid, limit, np.inf))
     return {
-        "recorded_oom_kills": float(np.nansum(rec["oom_kills"].to_numpy(dtype=float))),
+        "recorded_oom_kills": float(rec["oom_kills"].sum(min_count=1)),
         "cpu_capped_pct": float(capped.sum() / max((~np.isnan(cpu)).sum(), 1)),
     }
 
