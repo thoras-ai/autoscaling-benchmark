@@ -118,11 +118,23 @@ def cmd_extract_alibaba_2022(args):
 
 
 def cmd_forecast(args):
+    version = forecasts.forecaster_version(args.forecaster, args.version)
+    other = forecasts.stored_versions(Path(args.out)) - {version}
+    if other:
+        raise SystemExit(
+            f"{args.out} holds forecasts from forecaster version {', '.join(sorted(map(str, other)))}, "
+            f"not {version}; use another --out"
+        )
     opts = {"modes": args.modes.split(","), "forecaster": args.forecaster, "schedule": args.schedule}
-    _run("forecast", args, opts | {"horizon_min": args.horizon_min, "every_min": args.every_min})
+    opts |= {"horizon_min": args.horizon_min, "every_min": args.every_min, "version": version}
+    _run("forecast", args, opts)
 
 
 def cmd_compare(args):
+    versions = set() if args.baselines_only else forecasts.stored_versions(Path(args.out))
+    if len(versions) > 1:
+        found = ", ".join(sorted(map(str, versions)))
+        raise SystemExit(f"{args.out} holds forecasts from different forecaster versions ({found})")
     df, skipped = _run(
         "compare",
         args,
@@ -247,6 +259,9 @@ def main() -> None:
     f.add_argument("--forecaster", required=True, help="module:function to call per workload and metric")
     f.add_argument("--modes", default=",".join(forecasts.MODES))
     f.add_argument("--schedule", default="production", help="Passed to the forecaster and recorded")
+    f.add_argument(
+        "--version", default=None, help="Forecaster version to record (default: the module's VERSION)"
+    )
     f.add_argument(
         "--horizon-min", type=int, default=15, help="How far ahead each forecast looks (forecast_blocks)"
     )
