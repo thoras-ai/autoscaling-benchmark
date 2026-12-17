@@ -13,10 +13,14 @@ A workload here is one container of a deployment or statefulset, named
 cluster/namespace/kind/name/container, since requests are set per container.
 Usage is the mean across the workload's pods, as the contract defines it and
 as the traces are read; over steps longer than a minute, the step's peak
-where the export has one. Requests, limits and replica counts are the median
-over the minutes with usage. A step without both CPU and memory usage means
-the container was not running: it stays empty, and `gap_pct` counts it. Readings more often
-than once a minute, as from polling metrics-server, are averaged per minute.
+where the export has one. Requests and limits are the values held longest
+while the container ran (a limit set for under half that time counts as none);
+replica counts are the median. A step without both CPU and memory usage means
+the container was not running: it stays empty, and `gap_pct` counts it.
+Containers with under `min_days` of usage (default one), or not running for over 5% of their
+window, are skipped, since every policy is charged for every minute. Readings
+more often than once a minute, as from polling metrics-server, are averaged
+per minute.
 """
 
 from __future__ import annotations
@@ -28,6 +32,8 @@ import numpy as np
 import pandas as pd
 
 VERSIONS = ("1.0.0", "1.4.0")
+MAX_GAP = 0.05
+LIMIT_COVER = 0.5
 USAGE = {"cpu": "container.cpu.usage", "memory": "container.memory.working_set"}
 PEAKS = {"cpu": "thoras.container.cpu.usage.max", "memory": "thoras.container.memory.working_set.max"}
 LEVELS = {
@@ -79,7 +85,7 @@ def _on_grid(s: pd.Series, grid: pd.DatetimeIndex, step: pd.Timedelta, held: boo
     return out
 
 
-def read(path: Path) -> tuple[list[dict], list[tuple[str, str]]]:
+def read(path: Path, min_days: float = 1.0) -> tuple[list[dict], list[tuple[str, str]]]:
     """Workloads of one export, each a dict with `usage` (1-minute DataFrame)
     and the workload table's columns, and the (workload, reason) pairs skipped."""
     data = json.loads(Path(path).read_text())
@@ -146,6 +152,12 @@ def read(path: Path) -> tuple[list[dict], list[tuple[str, str]]]:
             continue
         grid = pd.date_range(usage.index[0], usage.index[-1], freq=step)
         gap_pct = 1 - len(usage) / len(grid)
+        if len(usage) * max(step_s, 60) < min_days * 86_400:
+            skipped.append((name, f"under {min_days:g}d of usage"))
+            continue
+        if gap_pct > MAX_GAP:
+            skipped.append((name, f"not running for {gap_pct:.0%} of its window"))
+            continue
         held = set(a.get("thoras.held_metrics", []))
         levels = {
             k: _on_grid(points(m), grid, step, m in held) if m in metrics else None for k, m in LEVELS.items()
@@ -161,13 +173,23 @@ def read(path: Path) -> tuple[list[dict], list[tuple[str, str]]]:
             skipped.append((name, f"no replica count ({REPLICAS[key[2]]})"))
             continue
 
-        def median(s: pd.Series | None) -> float | None:
-            if s is None or s[on].dropna().empty:
+        def held_most(s: pd.Series | None, cover: float = 0.0) -> float | None:
+            """The value held for the most running steps; None when set for
+            under `cover` of them."""
+            if s is None or s[on].dropna().empty or s[on].notna().mean() < cover:
                 return None
-            return float(s[on].median())
+            ran = s[on].dropna()
+            counts = ran.value_counts()
+            tied = counts.index[counts == counts.max()]
+            return float(ran[ran.isin(tied)].iloc[-1])  # a tie goes to the later value
 
-        if not median(levels["cpu_request"]) or not median(levels["memory_request"]):
+        cpu_request, memory_request = held_most(levels["cpu_request"]), held_most(levels["memory_request"])
+        if not cpu_request or not memory_request:
             skipped.append((name, "no CPU or memory request set"))
+            continue
+        replica_count = float(rep[on].median())
+        if not replica_count:
+            skipped.append((name, "zero replicas"))
             continue
         step_min = step_s // 60
         minute = pd.date_range(grid[0], grid[-1] + step - pd.Timedelta(minutes=1), freq="1min")
@@ -177,11 +199,11 @@ def read(path: Path) -> tuple[list[dict], list[tuple[str, str]]]:
             {
                 "workload": name,
                 "usage": u,
-                "cpu_request": median(levels["cpu_request"]),
-                "memory_request": median(levels["memory_request"]),
-                "cpu_limit": median(levels["cpu_limit"]) or None,
-                "memory_limit": median(levels["memory_limit"]) or None,
-                "replicas": median(rep),
+                "cpu_request": cpu_request,
+                "memory_request": memory_request,
+                "cpu_limit": held_most(levels["cpu_limit"], LIMIT_COVER) or None,
+                "memory_limit": held_most(levels["memory_limit"], LIMIT_COVER) or None,
+                "replicas": replica_count,
                 "resolution_min": step_min,
                 "gap_pct": gap_pct,
                 "source": a.get("thoras.source"),
@@ -190,9 +212,9 @@ def read(path: Path) -> tuple[list[dict], list[tuple[str, str]]]:
     return rows, skipped
 
 
-def extract(path: Path, out: Path, name: str) -> tuple[int, list[tuple[str, str]]]:
+def extract(path: Path, out: Path, name: str, min_days: float = 1.0) -> tuple[int, list[tuple[str, str]]]:
     """Write OUT/workloads/<name>.parquet and OUT/usage/<name>.parquet."""
-    rows, skipped = read(path)
+    rows, skipped = read(path, min_days=min_days)
     if not rows:
         raise ValueError(f"{path}: no container could be read; skipped: {skipped}")
     table = pd.DataFrame([{k: v for k, v in r.items() if k != "usage"} for r in rows]).assign(trace=name)

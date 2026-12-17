@@ -101,17 +101,23 @@ $B compare --data data/my-cluster/usage/savings-preview.parquet --out DIR --tune
 ```
 
 Use the full-resolution file, not `savings-preview.compact.otlp.json` or the
-zip: those hold 15-minute steps. The file is read whole into memory, about
-6 GB per 1,000 containers for 14 days at 1-minute steps. Each container of a
-deployment or statefulset is a workload, named
-`cluster/namespace/kind/name/container`. Requests, limits and replicas are
-their median over the minutes the container ran. Over steps longer than a
-minute, usage is the step's peak where the export has it. A step without both
-CPU and memory usage means the container was not running; it stays empty and
-is counted in the workload table's `gap_pct`. Readings more often than once a
-minute are averaged per minute. Containers with no request set, no replica
-count or mixed steps (`thoras.step_spans`) are skipped and listed with the
-reason, as are clusters savings-preview could not read. Leave out `--scenario` to replay the usage as
+zip: those hold 15-minute steps. When polling metrics-server, pass
+`--keep-raw 336h` so all 14 days stay at the poll interval; files with rolled-up
+steps (`thoras.step_spans`) are not read yet. The file is read whole into
+memory, about 35 GB per 1,000 containers for 14 days at 1-minute steps.
+
+Each container of a deployment or statefulset is a workload, named
+`cluster/namespace/kind/name/container`. Its request and limit are the values
+held longest while it ran (a limit set for under half that time counts as
+none); replicas are the median. Over steps longer than a minute, usage is the
+step's peak where the export has it. A step without both CPU and memory usage
+means the container was not running; it stays empty and is counted in the
+workload table's `gap_pct` (a fraction). Every policy is charged for every
+minute, so containers with under a day of usage (`--min-days`) or not running
+for over 5% of their window are skipped. Readings more often than once a minute are averaged
+per minute. Skipped containers (also: no request set, no or zero replicas,
+mixed steps) are listed with the reason, as are clusters savings-preview could
+not read. Leave out `--scenario` to replay the usage as
 recorded. Thoras forecasts for the workloads come from Thoras.
 
 ## Scenarios (`--scenario`)

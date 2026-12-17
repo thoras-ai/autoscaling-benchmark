@@ -95,8 +95,15 @@ def cmd_extract_alibaba(args):
     )
 
 
+def _days(text: str) -> float:
+    v = float(text)
+    if not v >= 0:  # also refuses NaN
+        raise argparse.ArgumentTypeError(f"not a number of days: {text}")
+    return v
+
+
 def cmd_extract_savings_preview(args):
-    n, skipped = savings_preview.extract(args.file.expanduser(), args.out, args.name)
+    n, skipped = savings_preview.extract(args.file.expanduser(), args.out, args.name, min_days=args.min_days)
     for name, reason in skipped:
         print(f"{name}: skipped ({reason})")
     print(f"{n} workloads; score with --data {args.out / 'usage' / (args.name + '.parquet')}")
@@ -219,6 +226,7 @@ def main() -> None:
     sp.add_argument("--file", required=True, type=Path, help="The full-resolution file, not the compact one")
     sp.add_argument("--out", required=True, type=Path)
     sp.add_argument("--name", default="savings-preview", help="Name of the dataset files")
+    sp.add_argument("--min-days", type=_days, default=1.0, help="Skip containers with less usage than this")
     sp.set_defaults(fn=cmd_extract_savings_preview)
 
     def common(p):

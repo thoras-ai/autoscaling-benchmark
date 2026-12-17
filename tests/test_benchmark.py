@@ -1,6 +1,7 @@
 """Unit tests: uv run --with pytest python -m pytest experiments/10_reliability_benchmark"""
 
 import json
+from functools import partial
 from importlib import import_module
 
 import numpy as np
@@ -469,6 +470,14 @@ def _container(cpu, mem, cpu_req, mem_req, step=60, cpu_lim=None):
     return ms
 
 
+@pytest.fixture
+def short_runs(monkeypatch):
+    """Lets the hand-built exports below, minutes long, past the one-day minimum."""
+    for fn in ("read", "extract"):
+        monkeypatch.setattr(_sp, fn, partial(getattr(_sp, fn), min_days=0))
+
+
+@pytest.mark.usefixtures("short_runs")
 def test_savings_preview_export_loads_as_a_dataset(tmp_path):
     n = 120
     cpu = [0.2 if i != 50 else None for i in range(n)]  # one-minute gap
@@ -490,6 +499,7 @@ def test_savings_preview_export_loads_as_a_dataset(tmp_path):
     assert table.gap_pct.iloc[0] == pytest.approx(1 / n)
 
 
+@pytest.mark.usefixtures("short_runs")
 def test_savings_preview_held_requests_hold_until_the_next_point(tmp_path):
     n = 100
     held_req = [1.0] + [None] * 29 + [0.25] + [None] * 68 + [0.25]  # changes at minute 30
@@ -506,10 +516,11 @@ def test_savings_preview_held_requests_hold_until_the_next_point(tmp_path):
         },
     )
     rows, _ = _sp.read(f)
-    assert rows[0]["cpu_request"] == 0.25  # median: 30 minutes at 1.0, 70 at 0.25
+    assert rows[0]["cpu_request"] == 0.25  # held longest: 30 minutes at 1.0, 70 at 0.25
     assert rows[0]["memory_request"] == 2e8
 
 
+@pytest.mark.usefixtures("short_runs")
 def test_savings_preview_polls_average_to_one_minute(tmp_path):
     cpu = [0.1, 0.3, 0.1, 0.3] * 10  # 15 s readings, 10 minutes
     f = _export(
@@ -533,6 +544,7 @@ def test_savings_preview_refuses_compact_files_and_other_versions(tmp_path):
         _sp.read(_export(tmp_path / "v.json", c, version="2.0.0"))
 
 
+@pytest.mark.usefixtures("short_runs")
 def test_savings_preview_skips_containers_without_usage(tmp_path):
     ms = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4)[1:]  # no CPU usage
     f = _export(
@@ -544,6 +556,7 @@ def test_savings_preview_skips_containers_without_usage(tmp_path):
     assert skipped == [("c/ns/deployment/api/init", "missing container.cpu.usage")]
 
 
+@pytest.mark.usefixtures("short_runs")
 def test_savings_preview_takes_step_peaks_and_reports_what_it_skips(tmp_path):
     ms = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4, step=300)
     ms.append(_metric("thoras.container.cpu.usage.max", [0.4] * 4, 300, kind="gauge"))
@@ -572,3 +585,30 @@ def test_savings_preview_takes_step_peaks_and_reports_what_it_skips(tmp_path):
         ("d", "cluster not read: expired"),
         ("c/ns/deployment/api/app", "no replica count (k8s.deployment.pod.desired)"),
     ]
+
+
+def test_savings_preview_skips_short_and_mostly_stopped_containers(tmp_path, monkeypatch):
+    c = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4)
+    _, skipped = _sp.read(_export(tmp_path / "a.json", {"app": (c, None)}))
+    assert skipped == [("c/ns/deployment/api/app", "under 1d of usage")]
+    monkeypatch.setattr(_sp, "read", partial(_sp.read, min_days=0))
+    cpu = [None if i % 10 == 5 else 0.1 for i in range(100)]  # stopped one minute in ten
+    c = _container(cpu, [1e8] * 100, [0.5] * 100, [2e8] * 100)
+    _, skipped = _sp.read(_export(tmp_path / "b.json", {"app": (c, None)}))
+    assert skipped == [("c/ns/deployment/api/app", "not running for 10% of its window")]
+    c = _container([0.1] * 4, [1e8] * 4, [0.5] * 4, [2e8] * 4)
+    _, skipped = _sp.read(_export(tmp_path / "z.json", {"app": (c, None)}, replicas=0))
+    assert skipped == [("c/ns/deployment/api/app", "zero replicas")]
+
+
+@pytest.mark.usefixtures("short_runs")
+def test_savings_preview_takes_requests_held_longest_and_drops_brief_limits(tmp_path):
+    n = 100
+    req = [1.0] * 40 + [0.25] * 60  # median 0.625, a value never set
+    lim = [None] * 95 + [4.0] * 5  # set for the last 5 minutes only
+    c = _container([0.1] * n, [1e8] * n, req, [2e8] * n, cpu_lim=lim)
+    rows, _ = _sp.read(_export(tmp_path / "x.json", {"app": (c, None)}))
+    assert rows[0]["cpu_request"] == 0.25 and rows[0]["cpu_limit"] is None
+    c = _container([0.1] * n, [1e8] * n, [0.25] * 50 + [1.0] * 50, [2e8] * n)
+    rows, _ = _sp.read(_export(tmp_path / "t.json", {"app": (c, None)}))
+    assert rows[0]["cpu_request"] == 1.0  # a tie goes to the later value
