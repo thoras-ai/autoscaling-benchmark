@@ -78,7 +78,12 @@ def same_usage(a: str | None, b: str | None, rtol: float = 1e-9) -> bool:
 def check(out: Path, w: Workload, mode: str, **settings) -> None:
     """Raise if the stored forecast was made from other usage or settings."""
     meta = cache_path(out, w.name, mode).with_suffix(".json")
-    if not meta.exists():
+    if not meta.exists():  # nothing recorded: reusable only by a run without a version
+        if settings.get("forecaster_version") is not None:
+            raise ValueError(
+                f"{w.name} ({mode}): stored forecasts record no forecaster_version, "
+                f"this run is {settings['forecaster_version']}; use another --out"
+            )
         return
     recorded = json.loads(meta.read_text())
     want = {"usage": fingerprint(w), **settings}
@@ -116,10 +121,13 @@ def write(out: Path, w: Workload, mode: str, result: dict, **settings) -> None:
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     path = cache_path(out, w.name, mode)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    # The sidecar goes first: a forecast is reused only once its Parquet exists, so an
+    # interrupted write never leaves forecasts without the settings they were made with.
+    meta, tmp = path.with_suffix(".json"), path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"usage": fingerprint(w), **settings}))
+    os.replace(tmp, meta)
     df.to_parquet(tmp, index=False)
     os.replace(tmp, path)  # an interrupted write never leaves a truncated file
-    path.with_suffix(".json").write_text(json.dumps({"usage": fingerprint(w), **settings}))
 
 
 def unpack(file: Path, out: Path) -> int:
@@ -150,10 +158,11 @@ def forecaster_version(spec: str, version: str | None = None) -> str | None:
 def stored_versions(out: Path) -> set:
     """The forecaster versions of the forecasts stored under `out` (None for
     ones recorded without a version)."""
-    return {
-        json.loads(meta.read_text()).get("forecaster_version")
-        for meta in (Path(out) / "forecasts").glob("*.json")
-    }
+    found = set()
+    for path in (Path(out) / "forecasts").glob("*.parquet"):
+        meta = path.with_suffix(".json")
+        found.add(json.loads(meta.read_text()).get("forecaster_version") if meta.exists() else None)
+    return found
 
 
 def load_forecaster(spec: str) -> Callable:

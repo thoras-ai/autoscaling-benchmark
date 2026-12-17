@@ -275,7 +275,8 @@ def main() -> None:
         fc = _forecasts(run, trace, source, scenario)
         if not traces[trace][1]:  # `actual` is derived usage; compare recomputes it from the trace
             fc = fc.drop(columns="actual")
-        res = pd.read_csv(run / "compare.csv").assign(
+        # a version is a label: "5.10" stays "5.10", and only an empty field is missing
+        res = pd.read_csv(run / "compare.csv", converters={"forecaster_version": lambda v: v or None}).assign(
             trace=trace,
             scenario=scenario,
             tune_days=cfg.get("tune_days"),

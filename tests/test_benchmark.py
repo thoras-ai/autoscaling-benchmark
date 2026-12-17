@@ -488,3 +488,17 @@ def test_compare_refuses_modes_from_different_versions(tmp_path):
     forecasts.compute(w, tmp_path, "assurance_optimized", spec, "quick", version="2")
     with pytest.raises(ValueError, match="different forecaster versions"):
         import_module(f"{_pkg}.comparisons").compare(w, tmp_path)
+
+
+def test_forecasts_without_a_sidecar_count_as_no_version(tmp_path):
+    forecasts = import_module(f"{_pkg}.forecasts")
+    spec = f"{__name__}:fake_forecaster"
+    w = _versioned_workload()
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick")
+    forecasts.cache_path(tmp_path, "svc", "balanced").with_suffix(".json").unlink()
+    other = _wl.Workload(**{**w.__dict__, "name": "svc2"})
+    forecasts.compute(other, tmp_path, "balanced", spec, "quick", version="1")
+    assert forecasts.stored_versions(tmp_path) == {None, "1"}
+    with pytest.raises(ValueError, match="no forecaster_version"):
+        forecasts.compute(w, tmp_path, "balanced", spec, "quick", version="1")
+    forecasts.compute(w, tmp_path, "balanced", spec, "quick")  # reused without a version
