@@ -133,11 +133,24 @@ def select_replay(
     for c in cands:
         alloc, used = _replay(c.predictions, usage, cutoff, scale_down, scale_up, since)
         if alloc.size:
-            miss = float(np.mean(used > alloc))
-            rows.append((miss <= max_above, miss, float(alloc.mean()), c))
-    ok = [r for r in rows if r[0]]
-    pool = ok or [r for r in rows if r[1] == min(x[1] for x in rows)]
-    return min(pool, key=lambda r: r[2])[3]
+            rows.append((float(np.mean(used > alloc)), float(alloc.mean()), c))
+    return cheapest(rows, max_above)
+
+
+def cheapest(scored: list[tuple], limit: float):
+    """Of (miss, cost, candidate) rows, the candidate of the cheapest row
+    whose miss is within `limit`, or with none, the cheapest of those that
+    miss least. Ties go to the earliest row."""
+    ok = [r for r in scored if r[0] <= limit]
+    pool = ok or [r for r in scored if r[0] == min(x[0] for x in scored)]
+    return min(pool, key=lambda r: r[1])[2]
+
+
+def tune(cands: list, replay, limits: dict[str, float] = PROFILES) -> dict:
+    """Profile -> the candidate `cheapest` picks at its limit, each
+    candidate replayed once: `replay(candidate)` gives its (miss, cost)."""
+    scored = [(*replay(c), c) for c in cands]
+    return {name: cheapest(scored, limit) for name, limit in limits.items()}
 
 
 def _replay(

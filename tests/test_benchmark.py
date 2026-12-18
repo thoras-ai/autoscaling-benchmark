@@ -2911,3 +2911,193 @@ def test_thoras_skips_a_workload_without_forecasts_at_its_forecast_blocks(tmp_pa
     assert pd.read_csv(run / "compare_skipped.csv").values.tolist() == [
         ["dev/ml/deployment/triton", "no balanced forecast at forecast_blocks 60m"]
     ]
+
+
+# --- GPU tuning ---------------------------------------------------------------
+
+
+def _hourly_spikes_bundle(path, spike=20):
+    """Six hours of a deployment asked for 10 inferences a second, `spike` in
+    minutes 40 to 59 of each hour, on two replicas the cluster ran
+    throughout, each on its own 1-GPU g5.xlarge node. Every recorded node
+    took 1 minute to Launched and 3 to Initialized, every pod 3 from
+    PodScheduled to Ready."""
+    owner = "ReplicaSet/triton-7d9f8c6b5"
+    pods = ("triton-7d9f8c6b5-aaaaa", "triton-7d9f8c6b5-bbbbb")
+    transitions, nodes, triton = [], [], []
+    per_pod = [spike / 2 if k % 12 >= 8 else 5 for k in range(72)]
+    for pod, node in zip(pods, ("node-a", "node-b")):
+        transitions += _nodeclaim(
+            f"gpu-{node}",
+            "gpu-preferred",
+            "g5.xlarge",
+            node=node,
+            created=-10,
+            launched=-9,
+            registered=-8,
+            initialized=-7,
+        )
+        transitions += _pod(pod, owner, node=node, created=-10, scheduled=-7, ready=[(-4, "True")])
+        nodes.append(_inventory("Node", node, "g5.xlarge", 1, "gpu-preferred", node=node))
+        triton += _triton(pod, per_pod, start=0)
+    nodepools = [_nodepool("gpu-preferred", 50, ["g5.xlarge"])]
+    return _gpu_bundle(path, transitions, triton, minutes=360, nodes=nodes, nodepools=nodepools)
+
+
+def _tuned(tmp_path, *flags, spike=20):
+    """compare --tune-days 0.125 (the first three hours) on
+    _hourly_spikes_bundle, with peak forecasts over 15 and 30 minutes made
+    every 15, and empty GPU nodes kept 10 minutes."""
+    _, usage = _extract_gpu(tmp_path, _hourly_spikes_bundle(tmp_path / "bundle", spike))
+    out = tmp_path / "run"
+    spec = f"{__name__}:peak_forecaster"
+    common = ["--data", str(usage), "--out", str(out), "--workers", "1"]
+    _cli("forecast", *common, "--forecaster", spec, "--horizon-min", "15,30", "--version", "peak-1")
+    _cli("compare", *common, "--tune-days", "0.125", "--node-scale-down-delay-min", "10", *flags)
+    return out
+
+
+_PICKS = [
+    "mode",
+    "forecast_blocks",
+    "forecast_interval",
+    "forecast_buffer_percentage",
+    "min_replicas",
+    "hpa_target_per_replica",
+]
+
+
+def test_gpu_tuning_picks_each_profiles_settings_on_the_observed_hours_and_scores_the_rest(tmp_path):
+    run = _tuned(tmp_path)
+    rows = pd.read_csv(run / "compare.csv").set_index("policy")
+    assert list(rows.index) == [
+        "replicas_as_recorded",
+        "hpa_inference",
+        "thoras",
+        "thoras_reliability",
+        "thoras_balanced",
+        "thoras_savings",
+    ]
+    assert set(rows.days) == {180 / 1440}
+    # Over the observed hours, a forecast over 30 minutes made at 15 sees the
+    # spike at 40 and its second replica serves from 26; over 15 minutes, or
+    # made every 30, it is made at 30 and serves from 41, leaving 10 of the
+    # 2400 inferences a second asked for unmet in each of three spikes
+    # (1.25%), within the savings profile's 2% only. The HPA at 100% of the
+    # per-replica throughput with no buffer keeps a second replica only for
+    # the spike; both modes forecast alike. minReplicas 2, the replicas the
+    # cluster ran, applies once Thoras first raises the replicas, at 35, so
+    # it misses only the first spike's first minute (0.42%, within the
+    # balanced profile's 0.5%) and is billed for less of the observed hours
+    # than a second node launched each hour at 20.
+    picks = rows.loc[["thoras_reliability", "thoras_balanced", "thoras_savings"], _PICKS]
+    assert picks.reset_index().values.tolist() == [
+        ["thoras_reliability", "balanced", "30m", "15m", "0%", 1, 10.0],
+        ["thoras_balanced", "balanced", "15m", "15m", "0%", 2, 10.0],
+        ["thoras_savings", "balanced", "15m", "15m", "0%", 1, 10.0],
+    ]
+    # Scored on the last three hours: the second node is billed from 21 to
+    # 75 of each hour (36 to 75 at 15 minutes), so for 165 (120) of the 180
+    # minutes, beside node-a throughout; at minReplicas 2 and as recorded,
+    # two nodes throughout.
+    hour = _G5_XLARGE * 8760 / 180
+    assert rows.loc["replicas_as_recorded", "cost_per_year"] == pytest.approx(360 * hour)
+    assert rows.loc["thoras_reliability", "cost_per_year"] == pytest.approx(345 * hour)
+    assert rows.loc["thoras_balanced", "cost_per_year"] == pytest.approx(360 * hour)
+    assert rows.loc["thoras_savings", "cost_per_year"] == pytest.approx(300 * hour)
+    assert rows.loc["thoras_reliability", "unmet_demand_pct"] == 0.0
+    assert rows.loc["thoras_savings", "unmet_demand_pct"] == pytest.approx(30 / 2400)
+    assert rows.loc["thoras_savings", "unmet_demand_at_peak_pct"] == pytest.approx(30 / 1200)
+
+
+def test_gpu_tuning_writes_each_profiles_settings_at_the_ast_paths_with_their_forecaster(tmp_path):
+    run = _tuned(tmp_path, "--thoras-group", "triton-pool")
+    config = json.loads((run / "tuning" / "dev__ml__deployment__triton.json").read_text())
+    assert config["workload"] == "dev/ml/deployment/triton"
+    assert list(config["profiles"]) == ["reliability", "balanced", "savings"]
+    assert config["profiles"]["reliability"] == {
+        "profile": "reliability",
+        "forecaster": f"{__name__}:peak_forecaster",
+        "forecaster_version": "peak-1",
+        "spec": {
+            "horizontal": {
+                "mode": "autonomous",
+                "minReplicas": 1,
+                "model": {
+                    "mode": "balanced",
+                    "forecast_blocks": "30m",
+                    "forecast_interval": "15m",
+                    "forecast_buffer_percentage": "0%",
+                    "group": "triton-pool",
+                },
+            }
+        },
+        "hpa": {
+            "metric": "inference rate per replica",
+            "target": {"type": "AverageValue", "averageValue": "10"},
+            "target_utilization": 1.0,
+            "per_replica_throughput": 10.0,
+        },
+    }
+    assert config["profiles"]["balanced"]["spec"]["horizontal"]["minReplicas"] == 2
+
+
+def test_gpu_tuning_with_no_candidate_within_the_limit_takes_the_cheapest_that_misses_least(tmp_path):
+    run = _tuned(tmp_path, "--thoras-max-replicas", "2", "--per-replica-throughput", "10", spike=30)
+    rows = pd.read_csv(run / "compare.csv").set_index("policy")
+    # maxReplicas 2 serves 20 of the 30 asked for in each spike, so every
+    # candidate leaves at least 600 of the 3000 observed unmet (20%), over
+    # every profile's limit. Those that serve 2 replicas from the start of
+    # each spike miss that least; of them, the cheapest keeps a second
+    # replica only for the spike, from a forecast over 30 minutes made at
+    # 15. The savings profile no longer takes the cheaper 15 minutes, which
+    # serves a minute late.
+    picks = rows.loc[["thoras_reliability", "thoras_balanced", "thoras_savings"], _PICKS]
+    assert picks.values.tolist() == [["balanced", "30m", "15m", "0%", 1, 10.0]] * 3
+    assert rows.loc["thoras_savings", "unmet_demand_pct"] == pytest.approx(600 / 3000)
+    config = json.loads((run / "tuning" / "dev__ml__deployment__triton.json").read_text())
+    assert config["profiles"]["savings"]["spec"]["horizontal"]["maxReplicas"] == 2
+
+
+def test_gpu_summary_gives_the_savings_of_each_tuned_profile_against_replicas_as_recorded(tmp_path):
+    run = _tuned(tmp_path)
+    md = (run / "compare.md").read_text()
+    # The costs of test_gpu_tuning_picks_each_profiles_settings_on_the_observed_hours_and_scores_the_rest:
+    # 345, 360 and 300 node-minutes of the 360 recorded in the last three hours.
+    assert (
+        "## Savings estimate\n\n"
+        "| policy | cost per year | replicas_as_recorded cost per year | savings per year | savings "
+        "| unmet demand at peak | replicas_as_recorded unmet demand at peak |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| thoras_reliability | $16,891 | $17,625 | $734 | 4.2% | 0.0% | 0.0% |\n"
+        "| thoras_balanced | $17,625 | $17,625 | $0 | 0.0% | 0.0% | 0.0% |\n"
+        "| thoras_savings | $14,688 | $17,625 | $2,938 | 16.7% | 2.5% | 0.0% |\n"
+    ) in md
+    assert "1 workloads scored (days 0.125 on), 0 skipped." in md
+    hour = _G5_XLARGE * 8760 / 180
+    savings = json.loads((run / "compare.json").read_text())["summary"]["savings"]
+    assert savings == [
+        {
+            "policy": f"thoras_{profile}",
+            "cost_per_year": pytest.approx(minutes * hour),
+            "replicas_as_recorded_cost_per_year": pytest.approx(360 * hour),
+            "savings_per_year": pytest.approx((360 - minutes) * hour),
+            "savings_pct": pytest.approx(1 - minutes / 360),
+            "unmet_demand_at_peak_pct": pytest.approx(unmet),
+            "replicas_as_recorded_unmet_demand_at_peak_pct": 0.0,
+        }
+        for profile, minutes, unmet in (
+            ("reliability", 345, 0.0),
+            ("balanced", 360, 0.0),
+            ("savings", 300, 30 / 1200),
+        )
+    ]
+
+
+def test_gpu_tuning_by_another_rule_than_replay_is_refused(tmp_path):
+    _, usage = _extract_gpu(tmp_path, _hourly_spikes_bundle(tmp_path / "bundle"))
+    out = tmp_path / "run"
+    argv = ["compare", "--data", str(usage), "--out", str(out), "--workers", "1", "--baselines-only"]
+    with pytest.raises(SystemExit, match="--tuning coverage is for cpu workloads; gpu tunes by replay"):
+        _cli(*argv, "--tune-days", "0.125", "--tuning", "coverage")
+    assert not out.exists()

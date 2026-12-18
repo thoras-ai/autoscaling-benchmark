@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
 
-from . import forecasts, scenarios, workloads
+from . import forecasts, scenarios, tuning, workloads
 
 
 class Skip(Exception):
@@ -48,6 +48,10 @@ class WorkloadType:
     options: Callable = lambda command, args: {}
     scenarios: bool = False  # whether --scenario applies
     per_blocks: bool = False  # forecasts stored per forecast_blocks, so --horizon-min takes several
+    # (w, out, **opts) -> the settings `--tune-days` replays for Thoras
+    candidates: Callable = lambda w, out, **opts: []
+    # profile -> the share of observed minutes (CPU) or demand (GPU) a candidate may miss
+    limits: dict = field(default_factory=lambda: dict(tuning.PROFILES))
 
 
 # name -> "module:attribute" of its WorkloadType, imported when first used

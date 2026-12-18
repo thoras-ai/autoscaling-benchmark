@@ -143,6 +143,11 @@ under "summary".
 the same simulated fleet, from the demand forecasts `forecast` stores per
 mode and forecast_blocks. It is scored by default when OUT holds forecasts,
 and refused without them unless `--baselines-only`.
+
+With `--tune-days`, every policy is scored on the days after the cutoff and
+Thoras is tuned per workload and profile on the days before it (`compare`,
+`candidates`); the summary adds the savings estimate, each tuned profile's
+cost per year against replicas_as_recorded beside its unmet demand at peak.
 """
 
 from __future__ import annotations
@@ -153,14 +158,14 @@ import math
 import re
 import zipfile
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO
 
 import numpy as np
 import pandas as pd
 
-from . import forecasts, workloads
+from . import forecasts, tuning, workloads
 from .harness import Skip, WorkloadType
 from .scoring import HOURS_PER_YEAR
 from .scoring import table as md_table
@@ -1269,6 +1274,139 @@ class _Fleet:
 
 POLICIES = ("replicas_as_recorded", "hpa_inference", "thoras")
 BASELINES = ("replicas_as_recorded", "hpa_inference")
+MINUTES_PER_DAY = 1440
+BUFFERS = (0.0, 0.1, 0.2, 0.3, 0.5)  # forecast_buffer_percentage candidates
+TARGETS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5)  # HPA target per replica candidates, of the per-replica throughput
+
+
+@dataclass(frozen=True)
+class Tuning:
+    """One candidate of `--tune-days`: Thoras's settings and the HPA's target under it."""
+
+    mode: str
+    forecast_blocks: int  # minutes
+    forecast_interval: int  # minutes
+    forecast_buffer_percentage: float
+    min_replicas: int
+    target_utilization: float
+
+    def apply(self, thoras: Thoras, hpa: HPA) -> tuple[Thoras, HPA]:
+        model = replace(
+            thoras,
+            mode=self.mode,
+            forecast_blocks=self.forecast_blocks,
+            forecast_interval=self.forecast_interval,
+            forecast_buffer_percentage=self.forecast_buffer_percentage,
+            min_replicas=self.min_replicas,
+        )
+        return model, replace(hpa, target_utilization=self.target_utilization)
+
+
+def _window(w: Workload, start: int, end: int | None = None) -> Workload:
+    """The workload over minutes start to end of its grid."""
+    grid = w.usage.index[start:end]
+    nodes = None if w.nodes is None else w.nodes[w.nodes.timestamp.isin(grid)]
+    return replace(w, usage=w.usage.iloc[start:end], recorded=w.recorded.iloc[start:end], nodes=nodes)
+
+
+def _lead_time_min(w: Workload) -> int:
+    """The recorded node lead time: median minutes from NodeClaim creation to Initialized."""
+    leads = [
+        c["lead_time_s"]["Initialized"]
+        for c in (w.fleet or {}).get("nodeclaims", [])
+        if c["lead_time_s"]["Initialized"] is not None
+    ]
+    return _minutes(float(np.median(leads))) if leads else 0
+
+
+def candidates(w: Workload, out: Path, hpa: HPA, thoras: Thoras, observed: Workload) -> list[Tuning]:
+    """The settings `--tune-days` replays, cheapest-looking first: per stored
+    mode, each stored forecast_blocks at or above the recorded node lead time
+    (the longest stored when none is), each forecast_interval the stored
+    forecasts allow up to it, each buffer of BUFFERS, minReplicas at the HPA's
+    and at the median and most replicas ready over the observed minutes, and
+    each HPA target of TARGETS. scaling_behavior.scale_down is not one:
+    Thoras never scales down, so it changes no replicas."""
+    ready = observed.recorded.ready_replicas[observed.usage.demand.notna().to_numpy()].dropna()
+    high = thoras.max_replicas if thoras.max_replicas is not None else hpa.max_replicas
+    seen = (math.ceil(ready.median()), int(ready.max())) if len(ready) else ()
+    least = [
+        m for m in sorted({hpa.min_replicas, *seen}) if m >= hpa.min_replicas and (high is None or m <= high)
+    ]
+    lead = _lead_time_min(w)
+    found = []
+    for mode in forecasts.MODES:
+        stored = forecasts.stored_blocks(out, w.name, mode)
+        for blocks in [b for b in stored if b >= lead] or stored[-1:]:
+            every = forecasts.settings(out, w.name, mode, blocks).get("every_min", 15)
+            for interval in range(every, blocks + 1, every):
+                for buffer in BUFFERS:
+                    for m in least:
+                        for target in TARGETS:
+                            found.append(Tuning(mode, blocks, interval, buffer, m, target))
+    return found
+
+
+def _duration(minutes: int) -> str:
+    return f"{minutes}m"
+
+
+def _buffer(share: float) -> str:
+    return f"{round(share * 100, 6):g}%"
+
+
+def _picks(c: Tuning, throughput: float) -> dict:
+    """A tuned profile's settings as compare.csv keeps them."""
+    return {
+        "mode": c.mode,
+        "forecast_blocks": _duration(c.forecast_blocks),
+        "forecast_interval": _duration(c.forecast_interval),
+        "forecast_buffer_percentage": _buffer(c.forecast_buffer_percentage),
+        "min_replicas": c.min_replicas,
+        "hpa_target_per_replica": throughput * c.target_utilization,
+    }
+
+
+def _tuning_config(profile: str, c: Tuning, thoras: Thoras, throughput: float, meta: dict) -> dict:
+    """One profile's settings at the AiScaleTarget's spec.horizontal paths, the
+    HPA target under it apart, and where they came from."""
+    model = {
+        "mode": c.mode,
+        "forecast_blocks": _duration(c.forecast_blocks),
+        "forecast_interval": _duration(c.forecast_interval),
+        "forecast_buffer_percentage": _buffer(c.forecast_buffer_percentage),
+    }
+    if thoras.group:
+        model["group"] = thoras.group
+    horizontal = {"mode": "autonomous", "minReplicas": c.min_replicas}
+    if thoras.max_replicas is not None:
+        horizontal["maxReplicas"] = thoras.max_replicas
+    if thoras.multiple_of:
+        horizontal["multipleOf"] = thoras.multiple_of
+    behavior = {
+        name: {"type": "percent", "percent": percent}
+        for name, percent in (
+            ("scale_up", thoras.scale_up_percent),
+            ("scale_down", thoras.scale_down_percent),
+        )
+        if percent is not None
+    }
+    if behavior:
+        horizontal["scaling_behavior"] = behavior
+    horizontal["model"] = model
+    target = throughput * c.target_utilization
+    return {
+        "profile": profile,
+        "forecaster": meta.get("forecaster"),
+        "forecaster_version": meta.get("forecaster_version"),
+        "spec": {"horizontal": horizontal},
+        "hpa": {
+            "metric": "inference rate per replica",
+            "target": {"type": "AverageValue", "averageValue": f"{round(target, 6):g}"},
+            "target_utilization": c.target_utilization,
+            "per_replica_throughput": throughput,
+        },
+    }
 
 
 def compare(
@@ -1282,6 +1420,8 @@ def compare(
     node_scale_down_delay_min: int | None = None,
     hpa: dict | None = None,
     thoras: dict | None = None,
+    tune_days: float = 0.0,
+    observe_days: float = 0.0,
     **_,
 ) -> list[dict]:
     """The GPU policies in `policies`. hpa_inference and thoras run on a fleet
@@ -1289,56 +1429,102 @@ def compare(
     needs, and their nodes are written to OUT/nodes/<workload>.parquet, a row
     per policy, node and minute billed or serving, as extraction writes the
     recorded ones. thoras reads the stored forecasts of its mode and
-    forecast_blocks; a workload without them is skipped."""
+    forecast_blocks; a workload without them is skipped.
+
+    With `tune_days`, every policy is scored on the minutes after the first
+    `tune_days` days, the per-replica throughput is estimated from the
+    observed days before them (the last `observe_days` of them, if given),
+    and Thoras is tuned per profile on those observed days (`candidates`,
+    `tuning.tune`): each candidate is simulated from the start of the
+    recording to the cutoff and scored on the observed minutes, its miss the
+    share of demand left unmet, its cost the cost per year. The picks are
+    scored as thoras_<profile>, kept as columns, and written as a tuning
+    config to OUT/tuning/<workload>.json."""
     price = prices(gpu_prices)
-    throughput = _throughput(w, per_replica_throughput, per_replica_throughput_file)
+    start = int(tune_days * MINUTES_PER_DAY)
+    if start and not w.usage.demand.iloc[start:].notna().any():
+        raise Skip(f"no samples after the first {tune_days:g} days")
+    since = max(start - int(observe_days * MINUTES_PER_DAY), 0) if observe_days else 0
+    observed = _window(w, since, start)
+    throughput = _throughput(observed if start else w, per_replica_throughput, per_replica_throughput_file)
+    scored = _window(w, start)
     sampled = w.usage.demand.notna().to_numpy()
     requests = w.recorded.requests[sampled].sum()
     queue = w.recorded.queue_us[sampled].sum() / requests / 1000 if requests else np.nan
+
+    def score(policy, ran, nodes, **extra):
+        return _scores(
+            scored, policy, ran.iloc[start:], nodes, throughput, price, queue_ms_per_request=queue, **extra
+        )
+
     rows = []
     if "replicas_as_recorded" in policies:
         recorded_nodes = w.nodes if w.nodes is not None else pd.DataFrame(columns=NODE_COLUMNS)
-        rows.append(
-            _scores(
-                w,
-                "replicas_as_recorded",
-                w.recorded,
-                recorded_nodes,
-                throughput,
-                price,
-                queue_ms_per_request=queue,
-            )
-        )
+        rows.append(score("replicas_as_recorded", w.recorded, recorded_nodes))
     fleet = _Fleet(w, seed, node_scale_down_delay_min)
     if fleet.missing:
         return rows
     hpa_model = HPA(**(hpa or {}))
-    start = w.recorded.iloc[0]
-    ready0 = int(start.ready_replicas)
-    initial = ready0 + int(start.pending_replicas)
+    first = w.recorded.iloc[0]
+    ready0 = int(first.ready_replicas)
+    initial = ready0 + int(first.pending_replicas)
     demand = w.usage.demand.to_numpy(dtype=float)
-    desired = {}
+    stored: dict[tuple[str, int], tuple[pd.DataFrame, int]] = {}
+
+    def forecast(mode: str, blocks: int) -> tuple[pd.DataFrame, int]:
+        if (mode, blocks) not in stored:
+            fc = forecasts.cached(out, w.name, mode, ("demand",), blocks)
+            if fc is None:
+                raise Skip(f"no {mode} forecast at forecast_blocks {blocks}m")
+            if fc["demand"] is None:
+                raise Skip("too little data to forecast")
+            forecasts.check(out, w, mode, blocks)
+            every = forecasts.settings(out, w.name, mode, blocks).get("every_min", 15)
+            stored[mode, blocks] = fc["demand"].predictions, every
+        return stored[mode, blocks]
+
+    def thoras_replicas(model: Thoras, h: HPA, on: Workload) -> np.ndarray:
+        predictions, every = forecast(model.mode, model.forecast_blocks)
+        target = throughput * h.target_utilization
+        suggested, starts = model.suggestions(predictions, every, w.resolution_min, target, on.usage.index)
+        return model.replicas(
+            on.usage.demand.to_numpy(dtype=float), suggested, starts, h, throughput, initial
+        )
+
+    desired, extra = {}, {}
     if "hpa_inference" in policies:
         desired["hpa_inference"] = hpa_model.replicas(demand, throughput, initial)
     if "thoras" in policies:
         model = Thoras(**(thoras or {}))
-        fc = forecasts.cached(out, w.name, model.mode, ("demand",), model.forecast_blocks)
-        if fc is None:
-            raise Skip(f"no {model.mode} forecast at forecast_blocks {model.forecast_blocks}m")
-        if fc["demand"] is None:
-            raise Skip("too little data to forecast")
-        forecasts.check(out, w, model.mode, model.forecast_blocks)
-        every = forecasts.settings(out, w.name, model.mode, model.forecast_blocks).get("every_min", 15)
-        target = throughput * hpa_model.target_utilization
-        suggested, starts = model.suggestions(
-            fc["demand"].predictions, every, w.resolution_min, target, w.usage.index
-        )
-        desired["thoras"] = model.replicas(demand, suggested, starts, hpa_model, throughput, initial)
+        desired["thoras"] = thoras_replicas(model, hpa_model, w)
+        if start:
+            head, replayed = _window(w, 0, start), {}
+
+            def replay(c: Tuning) -> tuple[float, float]:
+                d = thoras_replicas(*c.apply(model, hpa_model), head)
+                if d.tobytes() not in replayed:
+                    ran, nodes = _Fleet(head, seed, node_scale_down_delay_min).run(d, ready0)
+                    row = _scores(observed, "", ran.iloc[since:], nodes, throughput, price)
+                    replayed[d.tobytes()] = row["unmet_demand_pct"], row["cost_per_year"]
+                return replayed[d.tobytes()]
+
+            cands = TYPE.candidates(w, out, hpa=hpa_model, thoras=model, observed=observed)
+            if not cands:
+                raise Skip("no stored forecasts to tune on")
+            configs = {}
+            for profile, c in tuning.tune(cands, replay, TYPE.limits).items():
+                desired[f"thoras_{profile}"] = thoras_replicas(*c.apply(model, hpa_model), w)
+                extra[f"thoras_{profile}"] = _picks(c, throughput)
+                meta = forecasts.settings(out, w.name, c.mode, c.forecast_blocks)
+                configs[profile] = _tuning_config(profile, c, model, throughput, meta)
+            (out / "tuning").mkdir(exist_ok=True)
+            config = {"workload": w.name, "profiles": configs}
+            (out / "tuning" / f"{w.name.replace('/', '__')}.json").write_text(json.dumps(config, indent=1))
     tables = []
     for policy, replicas in desired.items():
         ran, nodes = _Fleet(w, seed, node_scale_down_delay_min).run(replicas, ready0)
         tables.append(nodes.assign(workload=w.name, policy=policy)[["workload", "policy", *NODE_COLUMNS]])
-        rows.append(_scores(w, policy, ran, nodes, throughput, price, queue_ms_per_request=queue))
+        rows.append(score(policy, ran, nodes, **extra.get(policy, {})))
     if tables:
         (out / "nodes").mkdir(exist_ok=True)
         pd.concat(tables, ignore_index=True).to_parquet(
@@ -1400,6 +1586,30 @@ def _figures(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     return policies, per
 
 
+def _savings(df: pd.DataFrame) -> pd.DataFrame:
+    """The savings estimate: each tuned profile's cost per year against
+    replicas_as_recorded's on the same workloads, beside both their unmet
+    demand at peak (the mean over those workloads)."""
+    recorded = df[df.policy == "replicas_as_recorded"].set_index("workload")
+    tuned = df[df.policy.str.startswith("thoras_") & df.workload.isin(recorded.index)]
+    out = []
+    for policy, g in tuned.groupby("policy", sort=False):
+        base = recorded.loc[g.workload]
+        cost, was = g.cost_per_year.sum(), base.cost_per_year.sum()
+        out.append(
+            {
+                "policy": policy,
+                "cost_per_year": cost,
+                "replicas_as_recorded_cost_per_year": was,
+                "savings_per_year": was - cost,
+                "savings_pct": 1 - cost / was if was else np.nan,
+                "unmet_demand_at_peak_pct": g.unmet_demand_at_peak_pct.mean(),
+                "replicas_as_recorded_unmet_demand_at_peak_pct": base.unmet_demand_at_peak_pct.mean(),
+            }
+        )
+    return pd.DataFrame(out)
+
+
 def figures(df: pd.DataFrame) -> dict:
     """The summary's figures as compare.json keeps them, unformatted."""
 
@@ -1407,7 +1617,10 @@ def figures(df: pd.DataFrame) -> dict:
         return [{k: None if pd.isna(v) else v for k, v in r.items()} for r in t.to_dict("records")]
 
     policies, per = _figures(df)
-    return {"policies": records(policies), "workloads": records(per)}
+    kept = {"policies": records(policies), "workloads": records(per)}
+    if not (savings := _savings(df)).empty:
+        kept["savings"] = records(savings)
+    return kept
 
 
 def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
@@ -1455,7 +1668,29 @@ def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
         "recorded queue time per request was above the threshold: inference_count is served demand, so in "
         "those minutes demand and unmet demand are understated.\n"
     )
-    text += f"\n{df.workload.nunique()} workloads scored (all days), {len(skipped)} skipped.\n"
+    savings = _savings(df)
+    if not savings.empty:
+        dollars = "${:,.0f}".format
+        text += "\n## Savings estimate\n\n" + md_table(
+            pd.DataFrame(
+                {
+                    "policy": savings.policy,
+                    "cost per year": savings.cost_per_year.map(dollars),
+                    "replicas_as_recorded cost per year": savings.replicas_as_recorded_cost_per_year.map(
+                        dollars
+                    ),
+                    "savings per year": savings.savings_per_year.map(dollars),
+                    "savings": savings.savings_pct.map(_num("{:.1%}")),
+                    "unmet demand at peak": savings.unmet_demand_at_peak_pct.map(pct),
+                    "replicas_as_recorded unmet demand at peak": savings[
+                        "replicas_as_recorded_unmet_demand_at_peak_pct"
+                    ].map(pct),
+                }
+            )
+        )
+    tune_days = getattr(args, "tune_days", 0)
+    window = f"days {tune_days:g} on" if tune_days else "all days"
+    text += f"\n{df.workload.nunique()} workloads scored ({window}), {len(skipped)} skipped.\n"
     nodes = int(df.drop_duplicates("workload").spot_or_reserved_nodes.sum())
     text += f"{nodes} spot or reserved GPU nodes priced on-demand.\n"
     asked = getattr(args, "policies", ())  # as typed, or as compare.json keeps it
@@ -1604,6 +1839,8 @@ def _percentage(text: str) -> float:
 def options(command: str, args) -> dict:
     if command != "compare":
         return {}
+    if args.tune_days and args.tuning != "replay":
+        raise SystemExit(f"--tuning {args.tuning} is for cpu workloads; gpu tunes by replay")
     given = args.per_replica_throughput_file
     versions = forecasts.stored_versions(Path(args.out))
     forecast = bool(versions)
@@ -1667,4 +1904,6 @@ TYPE = WorkloadType(
     add_arguments=add_arguments,
     options=options,
     per_blocks=True,
+    candidates=candidates,
+    limits=dict(tuning.PROFILES),
 )

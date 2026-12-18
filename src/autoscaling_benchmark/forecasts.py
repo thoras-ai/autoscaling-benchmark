@@ -200,7 +200,7 @@ def compute(
     and refuses ones recorded with another forecaster version (a forecast
     stored without one counts as version None). `version` defaults to the
     forecaster module's `VERSION`. With `per_blocks`, they are stored per
-    horizon."""
+    horizon, and the forecaster is recorded beside them."""
     settings = {"schedule": schedule, "horizon_min": horizon_min, "every_min": every_min}
     settings["forecaster_version"] = forecaster_version(forecaster, version)
     blocks = horizon_min if per_blocks else None
@@ -213,6 +213,8 @@ def compute(
     for m in metrics:
         pred = fn(w.series(m), m, mode, schedule=schedule, horizon_min=horizon_min, every_min=every_min)
         result[m] = None if pred is None else Forecast(pred.reset_index(drop=True))
+    if per_blocks:
+        settings["forecaster"] = forecaster
     write(out, w, mode, result, blocks, **settings)
     return result
 
@@ -228,6 +230,16 @@ def fill_actual(pred: pd.DataFrame, series: pd.DataFrame, horizon_min: int = 15)
     ends = list(pos[1:]) + [min(pos[-1] + horizon_min, len(target))] if len(pos) else []
     actual = [float(target[a:b].max()) for a, b in zip(pos, ends)]
     return pred.assign(actual=actual)
+
+
+def stored_blocks(out: Path, name: str, mode: str) -> list[int]:
+    """The horizons, in minutes, of a workload's forecasts stored per forecast_blocks in `mode`."""
+    stem = f"{name.replace('/', '__')}.{mode}."
+    found = (
+        p.name[len(stem) :].removesuffix("m.parquet")
+        for p in (Path(out) / "forecasts").glob(f"{stem}*m.parquet")
+    )
+    return sorted(int(b) for b in found if b.isdigit())
 
 
 def settings(out: Path, name: str, mode: str, blocks: int | None = None) -> dict:

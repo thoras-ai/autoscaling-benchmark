@@ -290,6 +290,24 @@ change passes `--thoras-scale-up-percent` or `--thoras-scale-down-percent`
 when `DIR/forecasts/` holds forecasts; asking for it without them is refused
 unless `--baselines-only`.
 
+With `--tune-days N`, a GPU source is scored on the days after N, the
+per-replica throughput is estimated from the observed days, and Thoras is
+tuned per workload on them by replay, at the same profiles as CPU. A
+profile's limit is the share of demand left unmet over the observed minutes:
+0.1% (`thoras_reliability`), 0.5% (`thoras_balanced`) or 2% (`thoras_savings`).
+Each candidate is simulated to the cutoff on the same fleet; the cheapest
+within the limit wins, or with none, the cheapest of those that leave the
+least unmet. Candidates are each stored `forecast_blocks` at or above the
+recorded node lead time with each `forecast_interval` the forecasts allow up
+to it, `forecast_buffer_percentage` 0-50%, `minReplicas` at the HPA's and at
+the median and most replicas ready, and the HPA target per replica at 50-100%
+of the per-replica throughput. `scaling_behavior.scale_down` is not one, as
+Thoras never scales down. The picks are columns of `compare.csv`, and
+`DIR/tuning/<workload>.json` holds each profile's settings at the
+AIScaleTarget's `spec.horizontal` paths, the HPA target apart, with the
+forecaster and its version. The summary's savings estimate is each profile's
+cost per year against `replicas_as_recorded`, beside its unmet demand at peak.
+
 ## Equal-cost and equal-size comparisons
 
 - `cost-curve`: Thoras at uniform buffers 0-300%, with and without VPA's
