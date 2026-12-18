@@ -28,6 +28,28 @@ from . import alibaba, comparisons, forecasts, savings_preview, scenarios, tunin
 from .scoring import head_to_head, summarize, table, to_markdown
 
 
+def _results(names: list[str], workers: int, command: str, source: str, out: str, opts: dict, scenario):
+    """(name, result) per workload as each finishes; with one worker, in this process."""
+
+    def failed(name: str, e: Exception) -> dict:  # report and keep going
+        return {"workload": name, "skipped": f"error: {e!r}"}
+
+    if workers == 1:
+        for n in names:
+            try:
+                yield n, comparisons.run_one(command, source, n, out, opts, scenario)
+            except Exception as e:
+                yield n, failed(n, e)
+        return
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(comparisons.run_one, command, source, n, out, opts, scenario): n for n in names}
+        for f in as_completed(futs):
+            try:
+                yield futs[f], f.result()
+            except Exception as e:
+                yield futs[f], failed(futs[f], e)
+
+
 def _run(command: str, args: argparse.Namespace, opts: dict) -> tuple[pd.DataFrame, list]:
     source = args.data
     out = Path(args.out)
@@ -42,23 +64,14 @@ def _run(command: str, args: argparse.Namespace, opts: dict) -> tuple[pd.DataFra
     )
 
     rows, skipped = [], []
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futs = {
-            pool.submit(comparisons.run_one, command, source, n, str(out), opts, args.scenario): n
-            for n in names
-        }
-        for i, f in enumerate(as_completed(futs), 1):
-            name = futs[f]
-            try:
-                r = f.result()
-            except Exception as e:  # report and keep going
-                r = {"workload": name, "skipped": f"error: {e!r}"}
-            if "skipped" in r:
-                skipped.append((name, r["skipped"]))
-                print(f"[{i}/{len(names)}] {name}: skipped ({r['skipped']})", flush=True)
-            else:
-                rows.extend(r["rows"])
-                print(f"[{i}/{len(names)}] {name}: {r['elapsed']:.0f}s", flush=True)
+    task = (command, source, str(out), opts, args.scenario)
+    for i, (name, r) in enumerate(_results(names, args.workers, *task), 1):
+        if "skipped" in r:
+            skipped.append((name, r["skipped"]))
+            print(f"[{i}/{len(names)}] {name}: skipped ({r['skipped']})", flush=True)
+        else:
+            rows.extend(r["rows"])
+            print(f"[{i}/{len(names)}] {name}: {r['elapsed']:.0f}s", flush=True)
 
     pd.DataFrame(skipped, columns=["workload", "reason"]).to_csv(out / f"{command}_skipped.csv", index=False)
     df = pd.DataFrame(rows)
@@ -214,7 +227,7 @@ def cmd_matched(args):
     _write_summary(args.out, "matched", text)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="python -m autoscaling_benchmark")
     sub = ap.add_subparsers(dest="command", required=True)
 
@@ -264,7 +277,7 @@ def main() -> None:
     def common(p):
         p.add_argument("--data", required=True, help="Directory written by an extract-* command")
         p.add_argument("--out", required=True)
-        p.add_argument("--workers", type=int, default=4)
+        p.add_argument("--workers", type=int, default=4, help="1: run in this process")
         p.add_argument("--only", help="Comma-separated workload names")
         p.add_argument(
             "--scenario",
@@ -319,7 +332,7 @@ def main() -> None:
         fn=cmd_matched
     )
 
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if getattr(args, "data", None):
         args.data = str(Path(args.data).expanduser().resolve())
     args.fn(args)
