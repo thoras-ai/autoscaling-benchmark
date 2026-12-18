@@ -1719,3 +1719,79 @@ def test_extract_gpu_collector_records_node_lead_times_pod_starts_and_scale_down
         {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-aaaaa", "seconds": 360},
         {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-bbbbb", "seconds": 960},
     ]
+
+
+def _compare_runs(tmp_path):
+    """A CPU run on a savings-preview export and a GPU run on a collector
+    bundle, each through compare at the command line."""
+    (tmp_path / "cpu").mkdir()
+    _, cpu = _extracted(tmp_path / "cpu")
+    _, gpu = _extract_gpu(tmp_path / "gpu", _rollout_bundle(tmp_path / "gpu" / "bundle"))
+    runs = tmp_path / "cpu-run", tmp_path / "gpu-run"
+    _cli("compare", "--data", str(cpu), "--out", str(runs[0]), "--baselines-only", "--workers", "1")
+    _cli("compare", "--data", str(gpu), "--out", str(runs[1]), "--workers", "1")
+    return runs
+
+
+def _sections(md):
+    """The report's sections by heading, each its lines up to the next one."""
+    sections, heading = {}, None
+    for line in md.splitlines():
+        if line.startswith("## "):
+            heading = line[3:]
+            sections[heading] = []
+        elif heading:
+            sections[heading].append(line)
+    return sections
+
+
+def test_report_puts_cpu_and_gpu_runs_in_their_own_sections(tmp_path):
+    cpu_run, gpu_run = _compare_runs(tmp_path)
+    out = tmp_path / "report.md"
+    _cli("report", str(cpu_run), str(gpu_run), "--out", str(out))
+
+    md = out.read_text()
+    assert md.split("\n## ")[0] == "# Benchmark report\n"  # nothing across the runs
+    sections = _sections(md)
+    assert list(sections) == ["CPU: savings-preview", "GPU: gpu-collector"]
+    for lines, run in zip(sections.values(), (cpu_run, gpu_run)):
+        own = (run / "compare.md").read_text().splitlines()
+        assert f"From `{run}`." in lines
+        body = [ln for ln in lines if not ln.startswith(("#", "From "))]
+        assert "\n".join(body).strip() == "\n".join(ln for ln in own if not ln.startswith("#")).strip()
+    gpu = "\n".join(sections["GPU: gpu-collector"])
+    assert "| replicas_as_recorded | 2 | 3.7% | 20.0% | 1.02 |" in gpu
+    assert "### Benchmark: gpu-collector, GPU" in gpu
+    cpu = "\n".join(sections["CPU: savings-preview"])
+    assert "### Benchmark: savings-preview, AWS" in cpu and "replicas_as_recorded" not in cpu
+
+
+def test_report_refuses_one_run_and_a_directory_without_compare_output(tmp_path):
+    cpu_run, gpu_run = _compare_runs(tmp_path)
+    out = tmp_path / "report.md"
+    with pytest.raises(SystemExit, match="two or more compare output directories"):
+        _cli("report", str(gpu_run), "--out", str(out))
+    (gpu_run / "compare.csv").unlink()
+    with pytest.raises(SystemExit, match=f"{gpu_run} holds no compare output"):
+        _cli("report", str(cpu_run), str(gpu_run), "--out", str(out))
+    assert not out.exists()
+
+
+def test_report_keeps_two_runs_of_one_type_apart(tmp_path):
+    _, gpu_run = _compare_runs(tmp_path)
+    again = tmp_path / "gpu-run-again"
+    _cli(
+        "compare",
+        "--data",
+        json.loads((gpu_run / "compare.json").read_text())["source"],
+        "--out",
+        str(again),
+        "--workers",
+        "1",
+    )
+    out = tmp_path / "report.md"
+    _cli("report", str(gpu_run), str(again), "--out", str(out))
+    md = out.read_text()
+    assert md.count("## GPU: gpu-collector\n") == 2
+    assert md.count("2 workloads scored (all days), 0 skipped.") == 2
+    assert f"From `{gpu_run}`." in md and f"From `{again}`." in md
