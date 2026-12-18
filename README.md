@@ -33,11 +33,16 @@ $B matched    --data SOURCE --out DIR
 
 # baselines only, no forecasts needed
 $B compare --data SOURCE --out DIR --scenario growth --tune-days 3 --baselines-only
+
+# 4. one report over CPU and GPU runs, a section per run
+$B report CPU_DIR GPU_DIR --out report.md
 ```
 
 Use a separate `--out` per scenario. Each command writes `DIR/<command>.csv`
 (one row per workload, cloud and policy), `DIR/<command>.md` (summary),
-`DIR/<command>_skipped.csv` and `DIR/<command>.json` (its settings).
+`DIR/<command>_skipped.csv` and `DIR/<command>.json` (its settings). `report`
+takes two or more `compare` directories and writes each run's summary under a
+heading of its workload type and source, never adding runs together.
 
 Tests: `uv run pytest`.
 

@@ -7,12 +7,15 @@ Reliability benchmark command line.
     $B compare    --data SOURCE --out DIR [--tune-days 3] [--baselines-only]
     $B cost-curve --data SOURCE --out DIR
     $B matched    --data SOURCE --out DIR
+    $B report     DIR DIR [DIR ...] --out FILE.md
 
 SOURCE is a directory written by an extract-* command. Thoras forecasts are
 read from DIR/forecasts/, either copied from the published dataset or
 written by `forecast`. Each command writes DIR/<command>.csv (one
 row per workload and policy), DIR/<command>.md (summary) and
-DIR/<command>_skipped.csv.
+DIR/<command>_skipped.csv. `report` puts the summaries of two or more
+`compare` runs in one file, a section per run headed by its workload type and
+source, and never adds runs together.
 """
 
 from __future__ import annotations
@@ -146,6 +149,31 @@ def cmd_compare(args):
     _compare("compare", args, opts)
 
 
+def _section(run: Path) -> str:
+    """One `compare` run's summary, rebuilt from its files by its type's hook."""
+    if not all((run / f).is_file() for f in ("compare.json", "compare.csv", "compare_skipped.csv")):
+        raise SystemExit(f"{run} holds no compare output")
+    settings = json.loads((run / "compare.json").read_text())
+    args = argparse.Namespace(data=settings.pop("source"), **settings)
+    try:
+        kind = harness.of(args.data)
+    except ValueError as e:
+        raise SystemExit(f"{run}: {e}")
+    skipped = list(pd.read_csv(run / "compare_skipped.csv").itertuples(index=False, name=None))
+    summary = kind.summaries["compare"](pd.read_csv(run / "compare.csv"), skipped, args)
+    summary = "\n".join("##" + ln if ln.startswith("#") else ln for ln in summary.splitlines())
+    heading = f"## {kind.name.upper()}: {workloads.describe(args.data)}"
+    return f"{heading}\n\nFrom `{run}`.\n\n{summary}\n"
+
+
+def cmd_report(args):
+    if len(args.runs) < 2:
+        raise SystemExit("report needs two or more compare output directories")
+    text = "# Benchmark report\n\n" + "\n".join(_section(run) for run in args.runs)
+    args.out.write_text(text)
+    print(f"{len(args.runs)} runs written to {args.out}")
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="python -m autoscaling_benchmark")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -209,6 +237,11 @@ def main(argv: list[str] | None = None) -> None:
     common(sub.add_parser("matched", help="Thoras and a flat cut at each baseline's size")).set_defaults(
         fn=lambda a: _compare("matched", a, {})
     )
+
+    r = sub.add_parser("report", help="The summaries of compare runs, a section per run")
+    r.add_argument("runs", nargs="+", type=Path, help="compare --out directories, two or more")
+    r.add_argument("--out", required=True, type=Path, help="The Markdown file to write")
+    r.set_defaults(fn=cmd_report)
 
     args = ap.parse_args(argv)
     if getattr(args, "data", None):
