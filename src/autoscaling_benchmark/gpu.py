@@ -125,6 +125,11 @@ per minute, billed or serving, are written to OUT/nodes/<workload>.parquet.
 The per-replica throughput comes from `--per-replica-throughput-file`, else
 `--per-replica-throughput`, else the estimate, with the recorded queue time
 per request (`queue_ms_per_request`) beside it.
+
+`thoras` (`Thoras`) replays Thoras horizontal autoscaling over that HPA on
+the same simulated fleet, from the demand forecasts `forecast` stores per
+mode and forecast_blocks. It is scored by default when OUT holds forecasts,
+and refused without them unless `--baselines-only`.
 """
 
 from __future__ import annotations
@@ -132,6 +137,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -141,7 +147,7 @@ from typing import IO
 import numpy as np
 import pandas as pd
 
-from . import workloads
+from . import forecasts, workloads
 from .harness import Skip, WorkloadType
 from .scoring import HOURS_PER_YEAR
 from .scoring import table as md_table
@@ -864,6 +870,134 @@ class HPA:
         return desired
 
 
+# scaling_behavior when the AST sets none: (scale_up, scale_down) percent by mode
+MODE_THRESHOLDS = {"balanced": (5, 5), "assurance_optimized": (5, 10)}
+
+
+@dataclass(frozen=True)
+class Thoras:
+    """Thoras horizontal autoscaling (`spec.horizontal`) as the operator
+    applies it, over the workload's HPA (`HPA`, read from the same flags as
+    hpa_inference).
+
+    A forecast of peak demand over `forecast_blocks` is made every
+    `forecast_interval` and applies a resolution after it is made, until the
+    next. Its suggestion is the HPA formula on the forecast raised by
+    `forecast_buffer_percentage`: ceil(forecast / the HPA's target per
+    replica). Each new suggestion is checked once against the replicas
+    running: if the change passes `scaling_behavior` and the replicas are
+    below the bounded max(suggestion, replicas), they are raised to it. Thoras
+    never scales down itself; when the HPA writes a new count, the scale is
+    mutated to the bounded max(suggestion, HPA's count), or to the bounded
+    suggestion when `minReplicas` is set and the HPA is at its own minimum.
+    Bounding clamps to `minReplicas` and `maxReplicas` (the HPA's when unset)
+    and rounds up to `multipleOf`, as the operator's AdjustReplicas does.
+    `scaling_behavior` defaults by mode when neither threshold is set. `group`
+    picks the forecasting engine in the product, here the forecaster that
+    made the stored forecasts, so it is recorded and changes nothing."""
+
+    forecast_blocks: int = 15  # minutes
+    forecast_interval: int | None = None  # minutes; None: as often as the forecasts were made
+    forecast_buffer_percentage: float = 0.0  # 0.1 for "10%"
+    mode: str = "balanced"
+    group: str | None = None
+    min_replicas: int | None = None
+    max_replicas: int | None = None
+    multiple_of: int | None = None
+    scale_up_percent: int | None = None
+    scale_down_percent: int | None = None
+
+    def _thresholds(self) -> tuple[float, float]:
+        if self.scale_up_percent is None and self.scale_down_percent is None:
+            return MODE_THRESHOLDS[self.mode]
+        return self.scale_up_percent or 0, self.scale_down_percent or 0
+
+    def _triggers(self, current: int, suggested: int) -> bool:
+        if current == suggested:
+            return False
+        up, down = self._thresholds()
+        threshold = up if suggested > current else down
+        return not threshold or current == 0 or abs(suggested - current) / current * 100 >= threshold
+
+    def _bounded(self, n: int, hpa: HPA) -> int:
+        low = self.min_replicas if self.min_replicas is not None else hpa.min_replicas
+        high = self.max_replicas if self.max_replicas is not None else hpa.max_replicas
+        n = max(min(n, high) if high is not None else n, low)
+        if self.multiple_of:
+            m = self.multiple_of
+            rounded = math.ceil(n / m) * m
+            if high is not None and rounded > high:
+                rounded = max(high // m, 1) * m
+                if rounded < low:
+                    rounded = math.ceil(low / m) * m
+            n = rounded
+        return n
+
+    def suggestions(
+        self, predictions: pd.DataFrame, every_min: int, lag_min: int, target: float, grid: pd.DatetimeIndex
+    ) -> np.ndarray:
+        """Suggested replicas per minute, -1 before the first; a new one
+        starts where it changes or repeats (`starts`)."""
+        interval = self.forecast_interval or every_min
+        if interval % every_min or interval > self.forecast_blocks:
+            raise Skip(
+                f"forecast_interval {interval}m is not a multiple of the stored forecasts' {every_min}m "
+                f"at most forecast_blocks {self.forecast_blocks}m"
+            )
+        p = predictions.iloc[:: interval // every_min]
+        at = grid.get_indexer(pd.DatetimeIndex(p.timestamp) + pd.Timedelta(minutes=lag_min))
+        buffered = p.prediction.to_numpy(dtype=float) * (1 + self.forecast_buffer_percentage)
+        suggested = np.full(len(grid), -1)
+        starts = np.zeros(len(grid), bool)
+        for i, value in zip(at, buffered):
+            if i >= 0 and not np.isnan(value):
+                suggested[i:] = math.ceil(value / target)
+                starts[i] = True
+        return suggested, starts
+
+    def replicas(
+        self,
+        demand: np.ndarray,
+        suggested: np.ndarray,
+        starts: np.ndarray,
+        hpa: HPA,
+        throughput: float,
+        initial: int,
+    ) -> np.ndarray:
+        target = throughput * hpa.target_utilization
+        current = max(initial, hpa.min_replicas)
+        recommended, history = current, []
+        desired = np.zeros(len(demand), int)
+        for t in range(len(demand)):
+            seen = demand[max(t - hpa.lag_min, 0)]
+            if not np.isnan(seen):
+                if current and abs(seen / (target * current) - 1) <= hpa.tolerance:
+                    recommended = current
+                else:
+                    recommended = math.ceil(seen / target)
+                recommended = max(recommended, hpa.min_replicas)
+                if hpa.max_replicas is not None:
+                    recommended = min(recommended, hpa.max_replicas)
+            history.append(recommended)
+            wanted = (
+                recommended
+                if recommended >= current
+                else min(current, max(history[max(t - hpa.scale_down_stabilization_min, 0) :]))
+            )
+            s = suggested[t]
+            if wanted != current:  # the HPA writes; the scale is mutated
+                if s < 0:
+                    current = wanted
+                elif self.min_replicas is not None and wanted == hpa.min_replicas:
+                    current = self._bounded(s, hpa)
+                else:
+                    current = self._bounded(max(s, wanted), hpa)
+            if starts[t] and self._triggers(current, s) and current < self._bounded(max(s, current), hpa):
+                current = self._bounded(max(s, current), hpa)
+            desired[t] = current
+        return desired
+
+
 def _minutes(seconds: float | None) -> int:
     return 0 if seconds is None else math.ceil(seconds / 60)
 
@@ -1096,7 +1230,8 @@ class _Fleet:
         return ran, table[NODE_COLUMNS]
 
 
-POLICIES = ("replicas_as_recorded", "hpa_inference")
+POLICIES = ("replicas_as_recorded", "hpa_inference", "thoras")
+BASELINES = ("replicas_as_recorded", "hpa_inference")
 
 
 def compare(
@@ -1109,12 +1244,15 @@ def compare(
     per_replica_throughput_file: str | None = None,
     node_scale_down_delay_min: int | None = None,
     hpa: dict | None = None,
+    thoras: dict | None = None,
     **_,
 ) -> list[dict]:
-    """The GPU policies in `policies`. hpa_inference runs on a fleet simulated
-    from the recording, when the recording has what the simulator needs, and
-    its nodes are written to OUT/nodes/<workload>.parquet, a row per node and
-    minute billed or serving, as extraction writes the recorded ones."""
+    """The GPU policies in `policies`. hpa_inference and thoras run on a fleet
+    simulated from the recording, when the recording has what the simulator
+    needs, and their nodes are written to OUT/nodes/<workload>.parquet, a row
+    per policy, node and minute billed or serving, as extraction writes the
+    recorded ones. thoras reads the stored forecasts of its mode and
+    forecast_blocks; a workload without them is skipped."""
     price = prices(gpu_prices)
     throughput = _throughput(w, per_replica_throughput, per_replica_throughput_file)
     sampled = w.usage.demand.notna().to_numpy()
@@ -1135,18 +1273,40 @@ def compare(
             )
         )
     fleet = _Fleet(w, seed, node_scale_down_delay_min)
-    if "hpa_inference" in policies and not fleet.missing:
-        start = w.recorded.iloc[0]
-        ready0 = int(start.ready_replicas)
-        desired = HPA(**(hpa or {})).replicas(
-            w.usage.demand.to_numpy(dtype=float), throughput, ready0 + int(start.pending_replicas)
+    if fleet.missing:
+        return rows
+    hpa_model = HPA(**(hpa or {}))
+    start = w.recorded.iloc[0]
+    ready0 = int(start.ready_replicas)
+    initial = ready0 + int(start.pending_replicas)
+    demand = w.usage.demand.to_numpy(dtype=float)
+    desired = {}
+    if "hpa_inference" in policies:
+        desired["hpa_inference"] = hpa_model.replicas(demand, throughput, initial)
+    if "thoras" in policies:
+        model = Thoras(**(thoras or {}))
+        fc = forecasts.cached(out, w.name, model.mode, ("demand",), model.forecast_blocks)
+        if fc is None:
+            raise Skip(f"no {model.mode} forecast at forecast_blocks {model.forecast_blocks}m")
+        if fc["demand"] is None:
+            raise Skip("too little data to forecast")
+        forecasts.check(out, w, model.mode, model.forecast_blocks)
+        every = forecasts.settings(out, w.name, model.mode, model.forecast_blocks).get("every_min", 15)
+        target = throughput * hpa_model.target_utilization
+        suggested, starts = model.suggestions(
+            fc["demand"].predictions, every, w.resolution_min, target, w.usage.index
         )
-        ran, nodes = fleet.run(desired, ready0)
+        desired["thoras"] = model.replicas(demand, suggested, starts, hpa_model, throughput, initial)
+    tables = []
+    for policy, replicas in desired.items():
+        ran, nodes = _Fleet(w, seed, node_scale_down_delay_min).run(replicas, ready0)
+        tables.append(nodes.assign(workload=w.name, policy=policy)[["workload", "policy", *NODE_COLUMNS]])
+        rows.append(_scores(w, policy, ran, nodes, throughput, price, queue_ms_per_request=queue))
+    if tables:
         (out / "nodes").mkdir(exist_ok=True)
-        nodes.assign(workload=w.name, policy="hpa_inference")[
-            ["workload", "policy", *NODE_COLUMNS]
-        ].to_parquet(out / "nodes" / f"{w.name.replace('/', '__')}.parquet", index=False)
-        rows.append(_scores(w, "hpa_inference", ran, nodes, throughput, price, queue_ms_per_request=queue))
+        pd.concat(tables, ignore_index=True).to_parquet(
+            out / "nodes" / f"{w.name.replace('/', '__')}.parquet", index=False
+        )
     return rows
 
 
@@ -1231,8 +1391,8 @@ def add_arguments(command: str, p) -> None:
     g = p.add_argument_group("GPU sources")
     g.add_argument(
         "--policies",
-        default=",".join(POLICIES),
-        help="Comma-separated GPU policies to score; simulated ones need the recorded GPU fleet",
+        help="Comma-separated GPU policies to score; simulated ones need the recorded GPU fleet, "
+        "thoras needs forecasts (default: all of them, thoras when OUT holds forecasts)",
     )
     g.add_argument("--seed", type=int, default=0, help="Seed of the simulated lead-time and pod-start draws")
     g.add_argument(
@@ -1258,15 +1418,76 @@ def add_arguments(command: str, p) -> None:
             default=default,
             help=f"hpa_inference: {text}" + (f" (default {default:g})" if default is not None else ""),
         )
+    t = p.add_argument_group("thoras (spec.horizontal of the AST; the HPA under it takes the --hpa-* flags)")
+    t.add_argument(
+        "--thoras-forecast-blocks",
+        default="15m",
+        help="model.forecast_blocks: the stored forecasts' horizon to read (default 15m)",
+    )
+    t.add_argument(
+        "--thoras-forecast-interval",
+        help="model.forecast_interval, at most forecast_blocks (default: as often as forecasts were made)",
+    )
+    t.add_argument(
+        "--thoras-forecast-buffer-percentage",
+        default="0%",
+        help="model.forecast_buffer_percentage (default 0%%)",
+    )
+    t.add_argument("--thoras-mode", choices=sorted(MODE_THRESHOLDS), default="balanced", help="model.mode")
+    t.add_argument("--thoras-group", help="model.group, recorded only: the forecaster stands for the engine")
+    t.add_argument("--thoras-min-replicas", type=int, help="minReplicas (default: the HPA's)")
+    t.add_argument("--thoras-max-replicas", type=int, help="maxReplicas (default: the HPA's)")
+    t.add_argument("--thoras-multiple-of", type=int, help="multipleOf")
+    t.add_argument(
+        "--thoras-scale-up-percent",
+        type=int,
+        help="scaling_behavior.scale_up percent (default: the mode's, when neither threshold is given)",
+    )
+    t.add_argument(
+        "--thoras-scale-down-percent",
+        type=int,
+        help="scaling_behavior.scale_down percent (default: the mode's, when neither threshold is given)",
+    )
+
+
+def _duration_min(text: str) -> int:
+    """Whole minutes of an AST duration ("15m", "1.5h", "1h30m"), or of bare minutes."""
+
+    if text.strip().isdigit():
+        return int(text)
+    parts = re.fullmatch(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:0s)?", text.strip())
+    if not parts or not any(parts.groups()):
+        raise ValueError(f"{text!r} is not a duration in minutes or hours, e.g. 15m or 1.5h")
+    minutes = float(parts[1] or 0) * 60 + float(parts[2] or 0)
+    if minutes <= 0 or minutes != int(minutes):
+        raise ValueError(f"{text!r} is not a positive number of whole minutes")
+    return int(minutes)
+
+
+def _percentage(text: str) -> float:
+    """forecast_buffer_percentage as a fraction: "10%" or 10 is 0.1."""
+    return float(str(text).strip().removesuffix("%")) / 100
 
 
 def options(command: str, args) -> dict:
     if command != "compare":
         return {}
     given = args.per_replica_throughput_file
-    policies = [p.strip() for p in args.policies.split(",") if p.strip()]
+    versions = forecasts.stored_versions(Path(args.out))
+    forecast = bool(versions)
+    if args.policies is None:
+        policies = list(POLICIES if forecast and not args.baselines_only else BASELINES)
+    else:
+        policies = [p.strip() for p in args.policies.split(",") if p.strip()]
     if unknown := sorted(set(policies) - set(POLICIES)):
         raise SystemExit(f"unknown GPU policy {', '.join(unknown)}; one of {', '.join(POLICIES)}")
+    if args.baselines_only:
+        policies = [p for p in policies if p != "thoras"]
+    if "thoras" in policies and not forecast:
+        raise SystemExit(
+            f"thoras needs forecasts in {args.out}; run forecast first, or pass --baselines-only"
+        )
+    args.policies = ",".join(policies)  # as the summary reads them
     return {
         "policies": policies,
         "seed": args.seed,
@@ -1274,6 +1495,31 @@ def options(command: str, args) -> dict:
         "per_replica_throughput_file": str(given.expanduser().resolve()) if given else None,
         "node_scale_down_delay_min": args.node_scale_down_delay_min,
         "hpa": {knob: getattr(args, f"hpa_{knob}") for knob in HPA_FLAGS},
+        "thoras": _thoras_options(args),
+        "forecaster_version": next(iter(versions)) if "thoras" in policies and len(versions) == 1 else None,
+    }
+
+
+def _thoras_options(args) -> dict:
+    try:
+        blocks = _duration_min(args.thoras_forecast_blocks)
+        interval = _duration_min(args.thoras_forecast_interval) if args.thoras_forecast_interval else None
+        buffer = _percentage(args.thoras_forecast_buffer_percentage)
+    except ValueError as e:
+        raise SystemExit(f"thoras: {e}")
+    if interval is not None and interval > blocks:
+        raise SystemExit("thoras: forecast_interval must be less than or equal to forecast_blocks")
+    return {
+        "forecast_blocks": blocks,
+        "forecast_interval": interval,
+        "forecast_buffer_percentage": buffer,
+        "mode": args.thoras_mode,
+        "group": args.thoras_group,
+        "min_replicas": args.thoras_min_replicas,
+        "max_replicas": args.thoras_max_replicas,
+        "multiple_of": args.thoras_multiple_of,
+        "scale_up_percent": args.thoras_scale_up_percent,
+        "scale_down_percent": args.thoras_scale_down_percent,
     }
 
 
@@ -1287,4 +1533,5 @@ TYPE = WorkloadType(
     add_commands=add_commands,
     add_arguments=add_arguments,
     options=options,
+    per_blocks=True,
 )

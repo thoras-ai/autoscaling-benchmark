@@ -3,6 +3,7 @@
 import json
 from functools import partial
 from importlib import import_module
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -2502,3 +2503,193 @@ def test_a_pod_start_runs_from_scheduling_so_a_wait_for_a_node_counts_once(tmp_p
     )
     fleet = json.loads((tmp_path / "unscheduled" / "data" / "fleet" / "gpu-collector.json").read_text())
     assert [s["seconds"] for s in fleet["pod_start_s"]] == [360, 180]  # created to Ready without PodScheduled
+
+
+# --- GPU forecasts and the thoras policy --------------------------------------
+
+
+def _forecast_gpu(usage, out, *flags):
+    spec = f"{__name__}:fake_forecaster"
+    _cli("forecast", "--data", str(usage), "--out", str(out), "--forecaster", spec, "--workers", "1", *flags)
+
+
+def test_forecast_stores_gpu_demand_forecasts_per_forecast_blocks_with_the_forecaster_version(tmp_path):
+    _, usage = _extract_gpu(tmp_path, _fleet_bundle(tmp_path / "bundle"))
+    out = tmp_path / "run"
+    _forecast_gpu(usage, out, "--horizon-min", "15,30,60", "--version", "fake-1", "--modes", "balanced")
+    stored = sorted(p.name for p in (out / "forecasts").glob("*.parquet"))
+    assert stored == [
+        "dev__ml__deployment__triton.balanced.15m.parquet",
+        "dev__ml__deployment__triton.balanced.30m.parquet",
+        "dev__ml__deployment__triton.balanced.60m.parquet",
+    ]
+    for blocks in (15, 30, 60):
+        path = out / "forecasts" / f"dev__ml__deployment__triton.balanced.{blocks}m"
+        df = pd.read_parquet(f"{path}.parquet")
+        assert set(df.metric) == {"demand"}
+        assert df.timestamp.tolist() == list(pd.date_range(_T0, periods=8, freq="15min"))
+        meta = json.loads(Path(f"{path}.json").read_text())
+        assert (meta["forecaster_version"], meta["horizon_min"], meta["every_min"]) == ("fake-1", blocks, 15)
+
+
+def test_gpu_forecasts_from_another_forecaster_version_are_refused(tmp_path):
+    _, usage = _extract_gpu(tmp_path, _fleet_bundle(tmp_path / "bundle"))
+    out = tmp_path / "run"
+    _forecast_gpu(usage, out, "--horizon-min", "15", "--version", "fake-1")
+    with pytest.raises(SystemExit, match="holds forecasts from forecaster version fake-1, not fake-2"):
+        _forecast_gpu(usage, out, "--horizon-min", "30", "--version", "fake-2")
+    assert sorted(p.name for p in (out / "forecasts").glob("*.parquet")) == [
+        "dev__ml__deployment__triton.assurance_optimized.15m.parquet",
+        "dev__ml__deployment__triton.balanced.15m.parquet",
+    ]
+    other = tmp_path / "other"
+    _forecast_gpu(usage, other, "--horizon-min", "15", "--version", "fake-2", "--modes", "balanced")
+    (out / "forecasts" / "dev__ml__deployment__triton.balanced.15m.json").write_bytes(
+        (other / "forecasts" / "dev__ml__deployment__triton.balanced.15m.json").read_bytes()
+    )
+    with pytest.raises(SystemExit, match=r"different forecaster versions \(fake-1, fake-2\)"):
+        _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1")
+
+
+def test_scenario_on_a_gpu_source_is_refused(tmp_path):
+    _, usage = _extract_gpu(tmp_path, _fleet_bundle(tmp_path / "bundle"))
+    out = tmp_path / "run"
+    with pytest.raises(SystemExit, match="--scenario is for cpu workloads, not gpu"):
+        _cli("compare", "--data", str(usage), "--out", str(out), "--scenario", "spikes", "--workers", "1")
+    with pytest.raises(SystemExit, match="--scenario is for cpu workloads, not gpu"):
+        _forecast_gpu(usage, out, "--scenario", "spikes")
+    assert not out.exists()
+
+
+def test_thoras_on_a_gpu_source_without_forecasts_is_refused_unless_baselines_only(tmp_path):
+    _, usage = _extract_gpu(tmp_path, _fleet_bundle(tmp_path / "bundle"))
+    out = tmp_path / "run"
+    argv = ["compare", "--data", str(usage), "--out", str(out), "--workers", "1"]
+    with pytest.raises(SystemExit, match=f"thoras needs forecasts in {out}; run forecast first"):
+        _cli(*argv, "--policies", "replicas_as_recorded,thoras")
+    assert not out.exists()
+    _cli(*argv, "--baselines-only")
+    assert set(pd.read_csv(out / "compare.csv").policy) == {"replicas_as_recorded", "hpa_inference"}
+
+
+def peak_forecaster(series, metric, mode, schedule, horizon_min, every_min):
+    """Knows the future: each forecast is the true peak over its horizon."""
+    target = series.target.to_numpy()
+    at = range(0, len(target), every_min)
+    pred = [float(target[i : i + horizon_min].max()) for i in at]
+    return pd.DataFrame(
+        {"timestamp": series.index[list(at)], "prediction": pred, "buffered": pred, "actual": pred}
+    )
+
+
+def _thoras(tmp_path, *flags, blocks="30", run="run"):
+    """compare on _fleet_bundle with peak forecasts every 15 minutes over
+    `blocks` minutes, the HPA under Thoras at 100% of the per-replica throughput."""
+    if not (tmp_path / "data").exists():
+        _extract_gpu(tmp_path, _fleet_bundle(tmp_path / "bundle"))
+    usage = tmp_path / "data" / "usage" / "gpu-collector.parquet"
+    out = tmp_path / run
+    spec = f"{__name__}:peak_forecaster"
+    _cli(
+        "forecast",
+        "--data",
+        str(usage),
+        "--out",
+        str(out),
+        "--forecaster",
+        spec,
+        "--workers",
+        "1",
+        "--horizon-min",
+        "15,30",
+        "--version",
+        "peak-1",
+    )
+    _cli(
+        "compare",
+        "--data",
+        str(usage),
+        "--out",
+        str(out),
+        "--workers",
+        "1",
+        "--hpa-target-utilization",
+        "1",
+        "--thoras-forecast-blocks",
+        f"{blocks}m",
+        *flags,
+    )
+    return out
+
+
+def _thoras_nodes(run):
+    n = pd.read_parquet(run / "nodes" / "dev__ml__deployment__triton.parquet")
+    n = n[(n.policy == "thoras") & n.billed]
+    minute = (n.timestamp - _T0) // pd.Timedelta(1, "min")
+    return minute.value_counts().reindex(range(120), fill_value=0).tolist()
+
+
+def test_thoras_requests_a_node_ahead_of_a_demand_spike_its_forecast_blocks_can_see(tmp_path):
+    run = _thoras(tmp_path)
+    assert set(pd.read_csv(run / "compare.csv").policy) == {"replicas_as_recorded", "hpa_inference", "thoras"}
+    # The forecast made at 15 sees the spike at 40 and applies at 20, a
+    # resolution later: a node is launched at 20, billed from 21, takes the
+    # replica at 23, which serves from 26. The forecast applied at 65 drops
+    # to one replica when the HPA next writes, at 66; the node goes 10 minutes later.
+    assert _thoras_nodes(run) == [1] * 21 + [2] * 55 + [1] * 44
+    row = _scores(run, "thoras")
+    assert (row.unmet_demand_pct, row.unmet_demand_at_peak_pct) == (0.0, 0.0)
+    assert (row.node_launches, row.short_of_capacity_min) == (1, 3)
+    assert row.avg_replicas == pytest.approx((120 + 40) / 120)
+    settings = json.loads((run / "compare.json").read_text())
+    assert settings["forecaster_version"] == "peak-1"
+
+
+def test_thoras_with_shorter_forecast_blocks_sees_the_spike_later_and_misses_its_first_minute(tmp_path):
+    row = _scores(_thoras(tmp_path, blocks="15"), "thoras")
+    # Forecast at 30, applied at 35: the replica serves from 41.
+    assert row.unmet_demand_pct == pytest.approx(10 / 1400)
+    assert row.unmet_demand_at_peak_pct == pytest.approx(10 / 400)
+
+
+def test_thoras_replica_bounds_multiple_of_and_scaling_behavior_change_its_replicas(tmp_path):
+    def run(name, *flags):
+        r = _thoras(tmp_path, *flags, run=name)
+        return _thoras_nodes(r), _scores(r, "thoras")
+
+    # minReplicas 2 applies from the first suggestion that moves the
+    # replicas, at 20, and holds the HPA's own minimum of 1 off at 66.
+    nodes, _ = run("min", "--thoras-min-replicas", "2")
+    assert nodes == [1] * 21 + [2] * 99
+    # maxReplicas 1 caps the HPA too: the spike goes unserved.
+    nodes, row = run("max", "--thoras-max-replicas", "1")
+    assert nodes == [1] * 120
+    assert row.unmet_demand_pct == pytest.approx(200 / 1400)
+    # multipleOf 3 rounds the suggestion of 2 up to 3, and the HPA's 1 too.
+    nodes, row = run("multiple", "--thoras-multiple-of", "3")
+    assert nodes == [1] * 21 + [3] * 99
+    assert row.node_launches == 2
+    # A scale-up threshold of 150% skips the suggestion of 2 replicas from
+    # 1, so the HPA scales up at 41 as hpa_inference does.
+    _, row = run("up", "--thoras-scale-up-percent", "150")
+    assert row.unmet_demand_pct == pytest.approx(70 / 1400)
+    # The operator never applies a scale-down, so its threshold changes nothing.
+    default, down = tmp_path / "default", tmp_path / "down"
+    _thoras(tmp_path, run="default")
+    _thoras(tmp_path, "--thoras-scale-down-percent", "50", run="down")
+    assert (default / "compare.csv").read_text() == (down / "compare.csv").read_text()
+
+
+def test_thoras_raises_the_forecast_by_its_buffer_percentage(tmp_path):
+    # 10 inferences a second raised 10% needs a second replica from the first
+    # forecast, applied at 5, and the spike's 20 a third from 20 until the
+    # HPA's scale-down at 65 takes the suggestion of 2 applied then.
+    nodes = _thoras_nodes(_thoras(tmp_path, "--thoras-forecast-buffer-percentage", "10%"))
+    assert nodes == [1] * 6 + [2] * 15 + [3] * 54 + [2] * 45
+
+
+def test_thoras_skips_a_workload_without_forecasts_at_its_forecast_blocks(tmp_path):
+    run = _thoras(tmp_path, blocks="60")
+    assert pd.read_csv(run / "compare_skipped.csv").values.tolist() == [
+        ["dev/ml/deployment/triton", "no balanced forecast at forecast_blocks 60m"]
+    ]

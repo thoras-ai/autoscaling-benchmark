@@ -131,9 +131,13 @@ def cmd_forecast(args):
             f"{args.out} holds forecasts from forecaster version {', '.join(sorted(map(str, other)))}, "
             f"not {version}; use another --out"
         )
+    kind = _type(args, "forecast")
+    horizons = args.horizon_min
+    if len(horizons) > 1 and not kind.per_blocks:
+        raise SystemExit(f"--horizon-min takes one value for {kind.name} workloads")
     opts = {"modes": args.modes.split(","), "forecaster": args.forecaster, "schedule": args.schedule}
-    opts |= {"horizon_min": args.horizon_min, "every_min": args.every_min, "version": version}
-    _type(args, "forecast")
+    opts |= {"horizon_min": horizons[0] if len(horizons) == 1 else horizons}
+    opts |= {"every_min": args.every_min, "version": version}
     _run("forecast", args, opts)
 
 
@@ -204,7 +208,10 @@ def main(argv: list[str] | None = None) -> None:
         "--version", default=None, help="Forecaster version to record (default: the module's VERSION)"
     )
     f.add_argument(
-        "--horizon-min", type=int, default=15, help="How far ahead each forecast looks (forecast_blocks)"
+        "--horizon-min",
+        type=lambda v: [int(h) for h in v.split(",")],
+        default=[15],
+        help="How far ahead each forecast looks (forecast_blocks); comma-separated for gpu workloads",
     )
     f.add_argument(
         "--every-min", type=int, default=15, help="How often a forecast is made (forecast_interval)"

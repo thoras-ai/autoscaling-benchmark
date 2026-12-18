@@ -45,6 +45,7 @@ class WorkloadType:
     # (command, args) -> the options it passes to that command's comparison
     options: Callable = lambda command, args: {}
     scenarios: bool = False  # whether --scenario applies
+    per_blocks: bool = False  # forecasts stored per forecast_blocks, so --horizon-min takes several
 
 
 # name -> "module:attribute" of its WorkloadType, imported when first used
@@ -74,18 +75,21 @@ def run_one(command: str, source: str, name: str, out: str, opts: dict, scenario
         w = scenarios.apply(scenario, w)
     try:
         if command == "forecast":
+            horizons = opts["horizon_min"]
             for mode in opts["modes"]:
-                forecasts.compute(
-                    w,
-                    Path(out),
-                    mode,
-                    opts["forecaster"],
-                    opts["schedule"],
-                    opts["horizon_min"],
-                    opts["every_min"],
-                    opts.get("version"),
-                    metrics=kind.metrics,
-                )
+                for horizon in horizons if isinstance(horizons, list) else [horizons]:
+                    forecasts.compute(
+                        w,
+                        Path(out),
+                        mode,
+                        opts["forecaster"],
+                        opts["schedule"],
+                        horizon,
+                        opts["every_min"],
+                        opts.get("version"),
+                        metrics=kind.metrics,
+                        per_blocks=kind.per_blocks,
+                    )
             rows = []
         else:
             rows = kind.comparisons[command](w, Path(out), **opts)

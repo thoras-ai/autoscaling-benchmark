@@ -274,6 +274,22 @@ same way. `--per-replica-throughput` and `--per-replica-throughput-file`
 (CSV `workload,per_replica_throughput`) replace the estimate; the `--hpa-*`
 options set the scaler, and `--policies` picks the policies scored.
 
+`thoras` models Thoras horizontal autoscaling (`spec.horizontal` of the
+AIScaleTarget) as the operator applies it, over an HPA set by the `--hpa-*`
+options, on the same simulated fleet. It needs demand forecasts: `forecast`
+on a GPU source stores one set per mode and horizon, so `--horizon-min
+15,30,60` stores three, and `compare` reads the ones `--thoras-forecast-blocks`
+and `--thoras-mode` name. A suggestion, ceil(forecast peak x (1 +
+`--thoras-forecast-buffer-percentage`) / the HPA's target per replica), is
+made every `--thoras-forecast-interval` and applies a resolution later. Thoras
+only scales up; the HPA's own changes are raised to the suggestion. Both are
+bounded by `--thoras-min-replicas`, `--thoras-max-replicas` and
+`--thoras-multiple-of`, and a suggestion moves the replicas only when the
+change passes `--thoras-scale-up-percent` or `--thoras-scale-down-percent`
+(the mode's defaults when neither is given). By default `thoras` is scored
+when `DIR/forecasts/` holds forecasts; asking for it without them is refused
+unless `--baselines-only`.
+
 ## Equal-cost and equal-size comparisons
 
 - `cost-curve`: Thoras at uniform buffers 0-300%, with and without VPA's
