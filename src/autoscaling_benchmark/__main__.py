@@ -116,6 +116,10 @@ def _compare(command: str, args: argparse.Namespace, opts: dict) -> None:
     if df.empty:
         return
     _write_summary(args.out, command, kind.summaries[command](df, skipped, args))
+    if command in kind.figures:
+        settings = Path(args.out) / f"{command}.json"
+        kept = json.loads(settings.read_text()) | {"summary": kind.figures[command](df)}
+        settings.write_text(json.dumps(kept, indent=1, default=str))
 
 
 # ---------------------------------------------------------------------------

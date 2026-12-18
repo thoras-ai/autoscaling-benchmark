@@ -39,6 +39,8 @@ class WorkloadType:
     comparisons: dict[str, Callable] = field(default_factory=dict)
     # command -> fn(rows, skipped, args) -> Markdown summary
     summaries: dict[str, Callable] = field(default_factory=dict)
+    # command -> fn(rows) -> the summary's figures, kept in <command>.json as "summary"
+    figures: dict[str, Callable] = field(default_factory=dict)
     add_commands: Callable = lambda subparsers: None  # its extract-* commands
     # (command, parser) -> None: that command's options for this type's sources
     add_arguments: Callable = lambda command, parser: None
