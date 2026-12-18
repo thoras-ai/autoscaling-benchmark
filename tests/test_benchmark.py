@@ -2035,8 +2035,9 @@ def _with_runs(bundle, runs):
 def _gap_bundle(path):
     """Six hours of one pod at 10 inferences a second, and a second pod
     pending in minutes 25 to 34. The Triton pass at minute 30 errors, the DCGM
-    pass at 60 is missing and the pass at 90 finds the store over its cap, so
-    the Triton samples of 30 and 90 are absent."""
+    pass at 60 is missing, which leaves Triton sampled, and the pass at 90
+    finds the store over its cap, so the Triton samples of 30 and 90 are
+    absent."""
     triton = [r for r in _triton("triton-0", [10] * 72, start=0) if r["time"] not in (_at(30), _at(90))]
     transitions = [
         *_pod("triton-0", "StatefulSet/triton", created=0, scheduled=0, ready=[(0, "True")]),
@@ -2049,16 +2050,29 @@ def _gap_bundle(path):
 def test_collection_gaps_and_storage_pauses_are_gaps_not_zero_demand(tmp_path):
     table, usage = _extract_gpu(tmp_path, _gap_bundle(tmp_path / "bundle"))
     demand = pd.read_parquet(usage).demand
-    gaps = [*range(25, 30), *range(55, 60), *range(85, 90)]
+    gaps = [*range(25, 30), *range(85, 90)]
     assert demand.isna().to_numpy().nonzero()[0].tolist() == gaps
-    assert demand.drop(gaps).tolist() == [10.0] * 345
-    assert pd.read_parquet(table).gap_pct.tolist() == pytest.approx([15 / 360])
+    assert demand.drop(gaps).tolist() == [10.0] * 350
+    assert pd.read_parquet(table).gap_pct.tolist() == pytest.approx([10 / 360])
 
     out = tmp_path / "run"
     _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1")
     row = pd.read_csv(out / "compare.csv").iloc[0]
     assert (row.unmet_demand_pct, row.avg_replicas) == (0.0, 1.0)
     assert row.short_of_capacity_min == 5  # minutes 30 to 34; 25 to 29 are in the gap
+
+
+def test_dcgm_run_errors_leave_triton_demand_sampled(tmp_path):
+    transitions = _pod("triton-0", "StatefulSet/triton", created=0, scheduled=0, ready=[(0, "True")])
+    bundle = _gpu_bundle(tmp_path / "bundle", transitions, _triton("triton-0", [10] * 24, start=0))
+    _with_runs(bundle, _runs(120, errored={("dcgm", 30)}, missing={("dcgm", 60)}))
+    table, usage = _extract_gpu(tmp_path, bundle)
+    assert pd.read_parquet(usage).demand.tolist() == [10.0] * 120
+    assert pd.read_parquet(table).gap_pct.tolist() == [0.0]
+
+    out = tmp_path / "run"
+    _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1")
+    assert pd.read_csv(out / "compare.csv").iloc[0].days == pytest.approx(120 / 1440)
 
 
 def _queueing_bundle(path):

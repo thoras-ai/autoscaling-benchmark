@@ -43,8 +43,8 @@ workload's count of them is `underprovisioned_min`.
 
 Minutes the collector didn't sample are gaps, not zero demand: demand is
 empty in them and `gap_pct` counts them. They are the minutes up to each
-collection pass whose `dcgm` or `triton` run in gpu_collection_runs errored or
-is missing, or whose `storage` run found the store over its cap (detail
+collection pass whose `triton` run in gpu_collection_runs errored or is
+missing, or whose `storage` run found the store over its cap (detail
 "paused: ..."), and the intervals to and from a null `inference_count`.
 Passes are missing only between the first and last recorded.
 
@@ -272,20 +272,20 @@ def _demand(samples: pd.DataFrame) -> tuple[pd.DataFrame, int]:
 
 
 def _gaps(runs: pd.DataFrame, every_min: float) -> pd.DatetimeIndex:
-    """Minutes the collector didn't sample: those up to each pass whose DCGM
-    or Triton run errored or is missing, or that found the store over its
-    cap. Passes are missing only between the first and last recorded."""
+    """Minutes the collector didn't sample: those up to each pass whose
+    Triton run errored or is missing, or that found the store over its cap.
+    Passes are missing only between the first and last recorded."""
     gaps = pd.DatetimeIndex([], tz="UTC")
     if runs.empty or not every_min > 0:
         return gaps
     every = pd.Timedelta(minutes=round(every_min))
-    runs = runs[runs.source.isin(["dcgm", "triton", "storage"])]
+    runs = runs[runs.source.isin(["triton", "storage"])]
     runs = runs.assign(tick=pd.to_datetime(runs.started_at, utc=True).dt.floor(every))
     paused = runs.detail.str.startswith("paused:")
-    sampled = [set(runs.tick[(runs.source == s) & (runs.error == "") & ~paused]) for s in ("dcgm", "triton")]
+    sampled = set(runs.tick[(runs.source == "triton") & (runs.error == "") & ~paused])
     over_cap = set(runs.tick[paused])
     for t in pd.date_range(runs.tick.min(), runs.tick.max(), freq=every):
-        if t in over_cap or not all(t in s for s in sampled):
+        if t in over_cap or t not in sampled:
             gaps = gaps.append(pd.date_range(t - every, t, freq="1min", inclusive="left"))
     return gaps
 
