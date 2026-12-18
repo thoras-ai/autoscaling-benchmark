@@ -1983,6 +1983,23 @@ def test_a_triton_counter_reset_is_neither_negative_nor_dropped_demand(tmp_path)
     assert pd.read_parquet(table).recorded_failures.tolist() == pytest.approx([16.0])
 
 
+def test_a_null_triton_counter_is_a_gap_not_a_reset(tmp_path):
+    # 1 inference a second from a count of 1e6: 1e6, 1e6+300, null, 1e6+900, ...
+    triton = _counting(_triton("triton-0", [1] * 50, start=0), "inference_count", [300] * 50, start=1e6)
+    triton[2]["inference_count"] = None
+    transitions = _pod("triton-0", "StatefulSet/triton", created=0, scheduled=0, ready=[(0, "True")])
+    bundle = _gpu_bundle(tmp_path / "bundle", transitions, triton, minutes=250)
+    table, usage = _extract_gpu(tmp_path, bundle)
+    demand = pd.read_parquet(usage).demand
+    assert demand.isna().to_numpy().nonzero()[0].tolist() == list(range(5, 15))
+    assert demand.dropna().tolist() == [1.0] * 240
+    assert pd.read_parquet(table).gap_pct.tolist() == pytest.approx([10 / 250])
+
+    out = tmp_path / "run"
+    _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1")
+    assert pd.read_csv(out / "compare.csv").iloc[0].unmet_demand_pct == 0.0
+
+
 def _runs(minutes, errored=(), missing=(), paused=(), every=5):
     """gpu_collection_runs of a collector passing every `every` minutes:
     `errored` and `missing` are (source, minute) pairs, `paused` the minutes

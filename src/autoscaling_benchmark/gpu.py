@@ -32,7 +32,8 @@ Demand is the inference rate (inferences a second) from Triton's cumulative
 grid. Samples join to pods on (namespace, pod) = (namespace, object_name), and
 each sample's rate is held over the interval it ends, so the sample interval
 is the workload's `resolution_min`. A decrease in a counter is a reset, after
-which the counter holds what it counted since.
+which the counter holds what it counted since; a null sample leaves the
+intervals to and from it unknown.
 
 `inference_count` is served demand, which understates what was asked of an
 under-provisioned service. A minute whose queue time per request (the
@@ -44,7 +45,8 @@ Minutes the collector didn't sample are gaps, not zero demand: demand is
 empty in them and `gap_pct` counts them. They are the minutes up to each
 collection pass whose `dcgm` or `triton` run in gpu_collection_runs errored or
 is missing, or whose `storage` run found the store over its cap (detail
-"paused: ..."). Passes are missing only between the first and last recorded.
+"paused: ..."), and the intervals to and from a null `inference_count`.
+Passes are missing only between the first and last recorded.
 
 The usage file also keeps what the cluster ran, per minute:
 `recorded_ready_replicas` (pods from Ready=True until Ready turns False or
@@ -240,9 +242,10 @@ def _controller(owner: str) -> tuple[str, str]:
 
 def _increase(counter: pd.Series) -> pd.Series:
     """A cumulative counter's increase over each interval. A decrease is a
-    reset, after which the counter holds what it counted since."""
+    reset, after which the counter holds what it counted since. An interval
+    to or from a null sample is unknown."""
     d = counter.diff()
-    return d.where(d >= 0, counter)
+    return d.mask(d < 0, counter)
 
 
 def _demand(samples: pd.DataFrame) -> tuple[pd.DataFrame, int]:
@@ -261,7 +264,9 @@ def _demand(samples: pd.DataFrame) -> tuple[pd.DataFrame, int]:
         offset = np.arange(n.sum()) - np.repeat(n.cumsum() - n, n)
         index = pd.DatetimeIndex(np.repeat(s.time.iloc[:-1], n)) + pd.to_timedelta(offset, "min")
         parts.append(pd.DataFrame(np.repeat(per_minute.to_numpy(), n, axis=0), index, per_minute.columns))
-    counts = pd.concat(parts).groupby(level=0).sum().rename(columns={v: k for k, v in COUNTERS.items()})
+    joined = pd.concat(parts)
+    counts = joined.groupby(level=0).sum().mask(joined.isna().groupby(level=0).any())
+    counts = counts.rename(columns={v: k for k, v in COUNTERS.items()})
     grid = pd.date_range(counts.index.min(), counts.index.max(), freq="1min")
     return counts.reindex(grid, fill_value=0.0), int(np.median(steps))
 
@@ -627,7 +632,7 @@ def extract(
             continue
         counts, resolution = _demand(s)
         grid = counts.index
-        gap = grid.isin(gaps.tz_convert(grid.tz))
+        gap = grid.isin(gaps.tz_convert(grid.tz)) | counts.demand.isna().to_numpy()
         if counts.demand[~gap].size < min_days * 1440:
             skipped.append((w, f"under {min_days:g}d of samples"))
             continue
