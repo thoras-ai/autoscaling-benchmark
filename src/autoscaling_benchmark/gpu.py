@@ -72,8 +72,10 @@ to the workloads last on it, or before any, to the first. A NodeClaim's node
 pool, instance type and capacity type are read from its transition rows. Per
 minute, the usage file also keeps the workload's share of GPU nodes billed,
 `recorded_gpu_nodes/<pool>/<instance type>`, and `recorded_node_launches`;
-for the cluster, `recorded_insufficient_capacity/<pool>/<instance type>`, the
-InsufficientCapacityError Events on NodeClaims; for the workload's pods,
+for the node pools the workload's pods ran on,
+`recorded_insufficient_capacity/<pool>/<instance type>`, the
+InsufficientCapacityError Events on their NodeClaims, the only refusals the
+simulated fleet meets; for the workload's pods,
 `recorded_failed_scheduling` (FailedScheduling Events mentioning
 `nvidia.com/`), `recorded_fallback_replicas` (ready replicas on a node pool
 weighted below the preferred one, by the NodePool generation in effect) and
@@ -752,12 +754,11 @@ def extract(
         mine = mine.assign(node=mine.object_uid.map(node_of))
         fleet_minutes.append(_nodes(claims, shares, w, mine, grid).assign(workload=w))
         if is_ice is not None:
+            used = {claims.nodepool[uid] for uid, by in shares.items() if by.get(w, np.zeros(1)).any()}
             ice = events[is_ice & (events.involved_kind == "NodeClaim")]
+            ice = ice[ice.involved_uid.map(claims.nodepool).isin(used - {""})]
             for (pool, itype), e in ice.groupby(
-                [
-                    ice.involved_uid.map(claims.nodepool).fillna(""),
-                    ice.involved_uid.map(claims.instance_type).fillna(""),
-                ]
+                [ice.involved_uid.map(claims.nodepool), ice.involved_uid.map(claims.instance_type)]
             ):
                 u[f"recorded_insufficient_capacity/{pool}/{itype}"] = _spread(e, grid)
             failed = events[

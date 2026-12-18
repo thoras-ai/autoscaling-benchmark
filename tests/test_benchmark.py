@@ -2528,20 +2528,34 @@ def _refused(name, pool, first, last):
 
 def test_hpa_inference_falls_back_to_the_lower_weight_pool_in_a_recorded_capacity_error_streak(tmp_path):
     preferred, preferred_ice = _refused("gpu-p-refused", "gpu-preferred", 40, 59)
-    fallback, fallback_ice = _refused("gpu-f-refused", "gpu-fallback", 45, 49)
+    fallback, fallback_ice = _refused("gpu-f-refused", "gpu-fallback", 40, 44)
     bundle = _fleet_bundle(tmp_path / "bundle", [*preferred, *fallback], [preferred_ice, fallback_ice])
     (run,) = _simulated(tmp_path, bundle)
-    # Asked for at 46, the second replica finds both pools refusing launches
-    # until the fallback pool takes one at 50. Its node is billed from 51 and
-    # takes the replica at 53, which serves from 56 until the HPA drops it
-    # at 71; the node goes 10 minutes later.
-    assert _nodes(run, instance_type="g4dn.xlarge") == [0] * 51 + [1] * 30 + [0] * 39
-    assert _nodes(run, "serving", instance_type="g4dn.xlarge") == [0] * 56 + [1] * 15 + [0] * 49
+    # Asked for at 46, the second replica is refused on the preferred pool
+    # and launches on the fallback pool, whose refusals don't count: the
+    # deployment never ran on it. Its node is billed from 47 and takes the
+    # replica at 49, which serves from 52 until the HPA drops it at 71; the
+    # node goes 10 minutes later.
+    assert _nodes(run, instance_type="g4dn.xlarge") == [0] * 47 + [1] * 34 + [0] * 39
+    assert _nodes(run, "serving", instance_type="g4dn.xlarge") == [0] * 52 + [1] * 19 + [0] * 49
     row = _scores(run)
-    assert row.short_of_capacity_min == 7
-    assert row.insufficient_capacity_min == 5
-    assert row.fallback_min == 15
+    assert row.short_of_capacity_min == 3
+    assert row.insufficient_capacity_min == 1
+    assert row.fallback_min == 19
     assert row.node_launches == 1
+
+
+def test_capacity_errors_count_only_on_the_node_pools_the_workload_uses(tmp_path):
+    # While the second replica waits for node-b, 20 to 22, launches are
+    # refused on the fallback pool, which the deployment never ran on, and on
+    # a NodeClaim the export has no rows of.
+    other, other_ice = _refused("gpu-f-refused", "gpu-fallback", 15, 30)
+    _, unknown_ice = _refused("cpu-refused", "default", 15, 30)
+    (run,) = _simulated(tmp_path, _fleet_bundle(tmp_path / "bundle", other, [other_ice, unknown_ice]))
+    usage = pd.read_parquet(tmp_path / "data" / "usage" / "gpu-collector.parquet")
+    assert not [c for c in usage.columns if c.startswith("recorded_insufficient_capacity/")]
+    recorded = _scores(run, "replicas_as_recorded")
+    assert (recorded.short_of_capacity_min, recorded.insufficient_capacity_min) == (3, 0)
 
 
 def _lead_time_spread_bundle(path):
