@@ -53,7 +53,7 @@ export, and ready from its start unless its first Ready row turns it ready.
 
 Skipped, with the reason in the skipped file: a workload with no Triton
 samples (served by something else), with no `request/nvidia.com/gpu`, with
-under `--min-days` of samples, or with over 5% of its window in gaps; and a
+under `--min-days` of samples (default one), or with over 5% of its window in gaps; and a
 pod with Triton samples but no transition rows in the export's range, whose
 owner is then unknown.
 
@@ -120,6 +120,7 @@ COUNTERS = {
     "requests": "request_success",
     "failures": "request_failure",
 }
+MIN_DAYS = 1.0  # as savings-preview extraction
 MAX_GAP = 0.05  # share of a workload's window in collection gaps above which it is skipped
 QUEUE_MS = 100.0  # queue time per request above which a minute counts as under-provisioned
 SERIES = ["namespace", "pod", "instance", "model", "version"]
@@ -463,7 +464,7 @@ def _fleet(claims, pools, nodes, pods, workload_of) -> dict:
 
 
 def extract(
-    bundle: Path, out: Path, cluster: str, name: str, min_days: float = 0.0, queue_ms: float = QUEUE_MS
+    bundle: Path, out: Path, cluster: str, name: str, min_days: float = MIN_DAYS, queue_ms: float = QUEUE_MS
 ) -> tuple[int, list[tuple[str, str]]]:
     """Write OUT/workloads/<name>.parquet, OUT/usage/<name>.parquet, the
     recorded fleet facts, OUT/fleet/<name>.json, and OUT/skipped/<name>.csv,
@@ -698,7 +699,7 @@ def add_commands(sub) -> None:
     e.add_argument("--out", required=True, type=Path)
     e.add_argument("--name", default="gpu-collector", help="Name of the dataset files")
     e.add_argument(
-        "--min-days", type=float, default=0.0, help="Skip workloads with fewer days of samples than this"
+        "--min-days", type=float, default=MIN_DAYS, help="Skip workloads with fewer days of samples than this"
     )
     e.add_argument(
         "--underprovisioned-queue-ms",

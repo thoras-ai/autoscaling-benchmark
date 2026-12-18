@@ -1249,7 +1249,17 @@ def _rollout_bundle(path):
 
 def _extract_gpu(tmp_path, bundle):
     data = tmp_path / "data"
-    _cli("extract-gpu-collector", "--bundle", str(bundle), "--cluster", "dev", "--out", str(data))
+    _cli(
+        "extract-gpu-collector",
+        "--bundle",
+        str(bundle),
+        "--cluster",
+        "dev",
+        "--out",
+        str(data),
+        "--min-days",
+        "0",
+    )
     return data / "workloads" / "gpu-collector.parquet", data / "usage" / "gpu-collector.parquet"
 
 
@@ -2038,6 +2048,8 @@ def test_rising_queue_time_flags_underprovisioned_minutes(tmp_path):
         str(data),
         "--underprovisioned-queue-ms",
         "200",
+        "--min-days",
+        "0",
     )
     assert pd.read_parquet(data / "workloads" / "gpu-collector.parquet").underprovisioned_min.tolist() == [10]
 
@@ -2115,3 +2127,10 @@ def test_extract_gpu_collector_with_no_triton_writes_nothing(tmp_path, capsys):
         _extract_gpu(tmp_path, _gpu_bundle(tmp_path / "bundle", transitions, []))
     assert "dev/ml/statefulset/vllm: skipped (no Triton samples)" in capsys.readouterr().out
     assert not (tmp_path / "data").exists()
+
+
+def test_extract_gpu_collector_skips_under_a_day_of_samples_by_default(tmp_path, capsys):
+    bundle, data = _rollout_bundle(tmp_path / "bundle"), tmp_path / "data"
+    with pytest.raises(SystemExit, match="no workload could be read"):
+        _cli("extract-gpu-collector", "--bundle", str(bundle), "--cluster", "dev", "--out", str(data))
+    assert "dev/ml/deployment/triton: skipped (under 1d of samples)" in capsys.readouterr().out
