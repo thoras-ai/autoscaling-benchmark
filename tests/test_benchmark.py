@@ -1325,6 +1325,9 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
         "queue_ms_per_request",
         "unmet_demand_pct",
         "unmet_demand_at_peak_pct",
+        "underprovisioned_min",
+        "recovery_p50_min",
+        "recovery_p90_min",
         "avg_replicas",
         "cloud",
         "cost_per_year",
@@ -1350,6 +1353,9 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "queue_ms_per_request": 0.0,
             "unmet_demand_pct": 100 / 1350,
             "unmet_demand_at_peak_pct": 100 / 250,
+            "underprovisioned_min": 0,
+            "recovery_p50_min": pytest.approx(float("nan"), nan_ok=True),
+            "recovery_p90_min": pytest.approx(float("nan"), nan_ok=True),
             "avg_replicas": 125 / 120,
             "cost_per_year": 0.0,
             "idle_gpu_hours": 0.0,
@@ -1370,6 +1376,9 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "queue_ms_per_request": 0.0,
             "unmet_demand_pct": 0.0,
             "unmet_demand_at_peak_pct": 0.0,
+            "underprovisioned_min": 0,
+            "recovery_p50_min": pytest.approx(float("nan"), nan_ok=True),
+            "recovery_p90_min": pytest.approx(float("nan"), nan_ok=True),
             "avg_replicas": 1.0,
             "cost_per_year": 0.0,
             "idle_gpu_hours": 0.0,
@@ -2379,6 +2388,9 @@ def test_hpa_inference_launches_a_node_and_removes_it_after_the_recorded_scale_d
             "queue_ms_per_request": 0.0,
             "unmet_demand_pct": 70 / 1400,
             "unmet_demand_at_peak_pct": 70 / 400,
+            "underprovisioned_min": pytest.approx(float("nan"), nan_ok=True),
+            "recovery_p50_min": pytest.approx(float("nan"), nan_ok=True),
+            "recovery_p90_min": pytest.approx(float("nan"), nan_ok=True),
             "avg_replicas": (120 + 19) / 120,
             "cloud": "aws",
             "cost_per_year": (120 + 34) * _G5_XLARGE / 120 * 8760,
@@ -2502,3 +2514,73 @@ def test_a_pod_start_runs_from_scheduling_so_a_wait_for_a_node_counts_once(tmp_p
     )
     fleet = json.loads((tmp_path / "unscheduled" / "data" / "fleet" / "gpu-collector.json").read_text())
     assert [s["seconds"] for s in fleet["pod_start_s"]] == [360, 180]  # created to Ready without PodScheduled
+
+
+def _spike_above_capacity_bundle(path):
+    """A deployment's first replica serves 10 inferences a second on node-a
+    throughout; demand is 20 in minutes 30 to 59 and 80 to 109. Each time the
+    preferred pool refuses launches (30 to 39, 80 to 89), so a second replica
+    waits for a fallback node and is Ready at 40, then at 100; it is deleted
+    at 60, then at 110, and its node 10 minutes later. Every node takes 1
+    minute to Launched and 3 to Initialized, every pod 3 from PodScheduled to
+    Ready. In the minutes the first replica is asked for 20, each request
+    waits 500 ms in the queue."""
+    owner = "ReplicaSet/triton-7d9f8c6b5"
+    p1, p2, p3 = (f"triton-7d9f8c6b5-{s}" for s in ("aaaaa", "bbbbb", "ccccc"))
+
+    def claim(name, pool, itype, node, created, deleting=None):
+        return _nodeclaim(
+            name,
+            pool,
+            itype,
+            node=node,
+            created=created,
+            launched=created + 1,
+            registered=created + 2,
+            initialized=created + 3,
+            deleting=deleting,
+        )
+
+    refused_1, ice_1 = _refused("gpu-p-refused-1", "gpu-preferred", 30, 39)
+    refused_2, ice_2 = _refused("gpu-p-refused-2", "gpu-preferred", 80, 89)
+    transitions = [
+        *claim("gpu-a", "gpu-preferred", "g5.xlarge", "node-a", -10),
+        *claim("gpu-f1", "gpu-fallback", "g4dn.xlarge", "node-f1", 34, deleting=70),
+        *claim("gpu-f2", "gpu-fallback", "g4dn.xlarge", "node-f2", 94, deleting=120),
+        *refused_1,
+        *refused_2,
+        *_pod(p1, owner, node="node-a", created=-10, scheduled=-7, ready=[(-4, "True")]),
+        *_pod(p2, owner, node="node-f1", created=30, scheduled=37, ready=[(40, "True")], deleting=60),
+        *_pod(p3, owner, node="node-f2", created=80, scheduled=97, ready=[(100, "True")], deleting=110),
+    ]
+    nodes = [
+        _inventory("Node", "node-a", "g5.xlarge", 1, "gpu-preferred", node="node-a"),
+        _inventory("Node", "node-f1", "g4dn.xlarge", 1, "gpu-fallback", node="node-f1", started=36),
+        _inventory("Node", "node-f2", "g4dn.xlarge", 1, "gpu-fallback", node="node-f2", started=96),
+    ]
+    nodepools = [
+        _nodepool("gpu-preferred", 50, ["g5.xlarge"]),
+        _nodepool("gpu-fallback", 10, ["g4dn.xlarge"]),
+    ]
+    first = [10] * 6 + [20] * 2 + [10] * 8 + [20] * 4 + [10] * 4
+    queued = [500 * 1000 * 20 * 300 if rate == 20 else 0 for rate in first]
+    triton = [
+        *_counting(_triton(p1, first, start=0), "queue_duration_us", queued),
+        *_triton(p2, [10] * 4, start=40),
+        *_triton(p3, [10] * 2, start=100),
+    ]
+    return _gpu_bundle(path, transitions, triton, nodes=nodes, nodepools=nodepools, events=[ice_1, ice_2])
+
+
+def test_recovery_runs_from_the_first_unserved_minute_after_a_capacity_error_to_full_demand(tmp_path):
+    bundle = _spike_above_capacity_bundle(tmp_path / "bundle")
+    (run,) = _simulated(tmp_path, bundle, "--per-replica-throughput", "10")
+    # As recorded: unserved from 30, when the preferred pool first refused,
+    # until the second replica serves at 40; then from 80 until 100.
+    recorded = _scores(run, "replicas_as_recorded")
+    assert (recorded.recovery_p50_min, recorded.recovery_p90_min) == (15, 19)
+    # hpa_inference asks for a second replica at 31 and at 81, is refused on
+    # the preferred pool both times and serves from the fallback pool 6
+    # minutes later (1 to Launched, 3 to Initialized, 3 to Ready, less the minute it launched).
+    hpa = _scores(run)
+    assert (hpa.recovery_p50_min, hpa.recovery_p90_min) == (6, 6)

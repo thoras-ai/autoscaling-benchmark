@@ -706,6 +706,8 @@ def load(source: str, name: str) -> Workload | None:
     if u.empty:
         return None
     recorded = u.filter(like="recorded_").rename(columns=lambda c: c.removeprefix("recorded_"))
+    if "underprovisioned" in u:
+        recorded["underprovisioned"] = u.underprovisioned.fillna(False).astype(bool)
     p = Path(source)
     fleet = p.parent.parent / "fleet" / f"{p.stem}.json"
     fleet = json.loads(fleet.read_text()) if fleet.exists() else None
@@ -773,6 +775,24 @@ def fleet_scores(nodes: pd.DataFrame, held_gpus: pd.Series, gpu_capacity: dict, 
     }
 
 
+def _recoveries(minutes: pd.DatetimeIndex, unmet: np.ndarray, refused: np.ndarray) -> np.ndarray:
+    """Minutes from the first unserved minute at or after a capacity error to
+    the first minute serving full demand again, per episode. One still
+    unserved at the end runs to the end of the minutes."""
+    out, error, start = [], False, None
+    end = minutes[-1] + pd.Timedelta(1, "min") if len(minutes) else None
+    for at, short, refusal in zip(minutes, unmet > 1e-9, refused):
+        error |= refusal
+        if start is None and short and error:
+            start = at
+        elif start is not None and not short:
+            out.append((at - start) / pd.Timedelta(1, "min"))
+            start, error = None, refusal
+    if start is not None:
+        out.append((end - start) / pd.Timedelta(1, "min"))
+    return np.array(out)
+
+
 def _scores(
     w: Workload, policy: str, ran: pd.DataFrame, nodes: pd.DataFrame, throughput: float, price: dict, **extra
 ) -> dict:
@@ -785,6 +805,8 @@ def _scores(
     ready = r.ready_replicas.to_numpy(dtype=float)
     unmet = np.maximum(demand - ready * throughput, 0.0)
     peak = demand >= np.percentile(demand, 95)
+    refused = r.filter(like="insufficient_capacity/").sum(axis=1).to_numpy() > 0
+    recoveries = _recoveries(r.index, unmet, refused)
     row = {
         "workload": w.name,
         "policy": policy,
@@ -793,13 +815,15 @@ def _scores(
         **extra,
         "unmet_demand_pct": unmet.sum() / demand.sum(),
         "unmet_demand_at_peak_pct": unmet[peak].sum() / demand[peak].sum(),
+        "underprovisioned_min": int(r.underprovisioned.sum()) if "underprovisioned" in r else np.nan,
+        "recovery_p50_min": np.percentile(recoveries, 50) if recoveries.size else np.nan,
+        "recovery_p90_min": np.percentile(recoveries, 90) if recoveries.size else np.nan,
         "avg_replicas": ready.mean(),
     }
     request = (w.fleet or {}).get("gpu_request", {}).get(w.name, np.nan)
     capacity = (w.fleet or {}).get("gpu_capacity", {})
     row |= fleet_scores(nodes, r.ready_replicas * request, capacity, price)
     pending = r.pending_replicas.to_numpy() > 0
-    refused = r.filter(like="insufficient_capacity/").sum(axis=1).to_numpy() > 0
     return row | {
         "short_of_capacity_min": int(pending.sum()),
         "insufficient_capacity_min": int((pending & refused).sum()),
