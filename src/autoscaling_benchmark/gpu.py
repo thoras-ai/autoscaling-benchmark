@@ -96,9 +96,10 @@ minutes with a replica on fallback (`fallback_min`), `node_launches`,
 `avg_gpu_nodes` billed and the `recorded_failures`; the node scores are 0
 on a source that recorded no GPU NodeClaims.
 
-Where the workload's nodes were billed, it is also costed at GPU node prices
-(`fleet_scores`): `cost_per_year`, `idle_gpu_hours`, the `cloud` the nodes
-ran on and `spot_or_reserved_nodes`, all priced on-demand. Prices are the
+Every workload is also costed at GPU node prices (`fleet_scores`):
+`cost_per_year`, `idle_gpu_hours`, the `cloud` its nodes ran on and
+`spot_or_reserved_nodes`, all priced on-demand, and 0 on no cloud without
+billed GPU nodes. Prices are the
 bundled gpu_prices.json (EC2 on-demand, us-east-1, as the Thoras product
 prices nodes), with any `--gpu-prices` file's instance types in their place;
 a workload on an unpriced instance type is skipped.
@@ -716,11 +717,11 @@ def fleet_scores(nodes: pd.DataFrame, held_gpus: pd.Series, gpu_capacity: dict, 
     billed nodes not held by a serving replica, at `gpu_capacity` GPUs a node
     (time-sliced slots); empty when a type's capacity or the GPUs held are
     unknown. A fleet with an unpriced instance type raises Skip; one with no
-    billed nodes has no scores."""
+    billed nodes scores 0 on no cloud."""
     nodes = nodes[nodes.timestamp.isin(held_gpus.index)]
     billed = nodes[nodes.billed]
     if billed.empty:
-        return {}
+        return {"cloud": "", "cost_per_year": 0.0, "idle_gpu_hours": 0.0, "spot_or_reserved_nodes": 0}
     cloud_of = {t: cloud for cloud, types in prices.items() for t in types}
     types = sorted(set(billed.instance_type))
     if unpriced := [t for t in types if t not in cloud_of]:
@@ -763,11 +764,10 @@ def compare(w: Workload, out: Path, gpu_prices: str | None = None, **_) -> list[
         "unmet_demand_at_peak_pct": unmet[peak].sum() / demand[peak].sum(),
         "avg_replicas": ready.mean(),
     }
-    if w.nodes is not None:
-        request = (w.fleet or {}).get("gpu_request", {}).get(w.name, np.nan)
-        held = r.ready_replicas * request
-        capacity = (w.fleet or {}).get("gpu_capacity", {})
-        row |= fleet_scores(w.nodes, held, capacity, prices(gpu_prices))
+    nodes = w.nodes if w.nodes is not None else pd.DataFrame(columns=NODE_COLUMNS)
+    request = (w.fleet or {}).get("gpu_request", {}).get(w.name, np.nan)
+    capacity = (w.fleet or {}).get("gpu_capacity", {})
+    row |= fleet_scores(nodes, r.ready_replicas * request, capacity, prices(gpu_prices))
     pending = r.pending_replicas.to_numpy() > 0
     refused = r.filter(like="insufficient_capacity/").sum(axis=1).to_numpy() > 0
     row |= {
@@ -791,14 +791,12 @@ def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
             "avg replicas": g.avg_replicas.mean().map("{:.2f}".format),
         }
     )
-    if "cost_per_year" in df:
-        summary["cost per year"] = g.cost_per_year.sum().map("${:,.0f}".format)
-        summary["idle GPU-hours"] = g.idle_gpu_hours.sum(min_count=1).map("{:,.1f}".format)
+    summary["cost per year"] = g.cost_per_year.sum().map("${:,.0f}".format)
+    summary["idle GPU-hours"] = g.idle_gpu_hours.sum(min_count=1).map("{:,.1f}".format)
     text = f"# Benchmark: {workloads.describe(args.data)}, GPU\n\n" + md_table(summary.reset_index())
     text += f"\n{df.workload.nunique()} workloads scored (all days), {len(skipped)} skipped.\n"
-    if "spot_or_reserved_nodes" in df:
-        nodes = int(df.drop_duplicates("workload").spot_or_reserved_nodes.sum())
-        text += f"{nodes} spot or reserved GPU nodes priced on-demand.\n"
+    nodes = int(df.drop_duplicates("workload").spot_or_reserved_nodes.sum())
+    text += f"{nodes} spot or reserved GPU nodes priced on-demand.\n"
     return text
 
 

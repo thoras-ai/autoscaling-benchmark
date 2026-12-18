@@ -1325,6 +1325,10 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
         "unmet_demand_pct",
         "unmet_demand_at_peak_pct",
         "avg_replicas",
+        "cloud",
+        "cost_per_year",
+        "idle_gpu_hours",
+        "spot_or_reserved_nodes",
         "short_of_capacity_min",
         "insufficient_capacity_min",
         "fallback_min",
@@ -1337,7 +1341,7 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
     # minutes 95 to 99 one pod is asked for 30, so 20 of the 30 go unmet, 100
     # of the 1350 inferences a second-minute over the run, and 100 of the 250
     # in the peak minutes (demand at or above its 95th percentile, 20).
-    assert by.loc["dev/ml/deployment/triton"].to_dict() == pytest.approx(
+    assert by.loc["dev/ml/deployment/triton"].drop("cloud").to_dict() == pytest.approx(
         {
             "policy": "replicas_as_recorded",
             "days": 120 / 1440,
@@ -1345,6 +1349,9 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "unmet_demand_pct": 100 / 1350,
             "unmet_demand_at_peak_pct": 100 / 250,
             "avg_replicas": 125 / 120,
+            "cost_per_year": 0.0,
+            "idle_gpu_hours": 0.0,
+            "spot_or_reserved_nodes": 0,
             "short_of_capacity_min": 1,
             "insufficient_capacity_min": 0,
             "fallback_min": 0,
@@ -1353,7 +1360,7 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "recorded_failures": 0.0,
         }
     )
-    assert by.loc["dev/ml/statefulset/embed"].to_dict() == pytest.approx(
+    assert by.loc["dev/ml/statefulset/embed"].drop("cloud").to_dict() == pytest.approx(
         {
             "policy": "replicas_as_recorded",
             "days": 120 / 1440,
@@ -1361,6 +1368,9 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "unmet_demand_pct": 0.0,
             "unmet_demand_at_peak_pct": 0.0,
             "avg_replicas": 1.0,
+            "cost_per_year": 0.0,
+            "idle_gpu_hours": 0.0,
+            "spot_or_reserved_nodes": 0,
             "short_of_capacity_min": 0,
             "insufficient_capacity_min": 0,
             "fallback_min": 0,
@@ -1369,6 +1379,7 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "recorded_failures": 0.0,
         }
     )
+    assert by.cloud.isna().all()  # no GPU nodes recorded
     md = (out / "compare.md").read_text()
     assert "# Benchmark: gpu-collector, GPU" in md
     assert "| replicas_as_recorded | 2 | 3.7% | 20.0% | 1.02 |" in md
