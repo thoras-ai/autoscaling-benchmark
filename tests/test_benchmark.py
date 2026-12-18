@@ -916,3 +916,62 @@ def _all_points(doc):
             for m in sm["metrics"]:
                 for kind in ("gauge", "sum"):
                     yield from m.get(kind, {}).get("dataPoints", [])
+
+
+# --- command line ------------------------------------------------------------
+
+
+def _cli(*argv):
+    import_module(f"{_pkg}.__main__").main([*argv])
+
+
+def test_savings_preview_export_through_compare_baselines_only(tmp_path, capsys):
+    n = 100
+    cpu = [0.2] * 90 + [0.3] * 10  # the last 10 minutes at the 0.3-core limit
+    app = _container(cpu, [1e8] * n, [0.5] * n, [2e8] * n, cpu_lim=[0.3] * n)
+    unrequested = _container([0.1] * n, [1e8] * n, [0.5] * n, [2e8] * n)[:2] + [
+        _metric("k8s.container.memory.request.desired", [2e8] * n, 60)
+    ]
+    f = _export(tmp_path / "x.otlp.json", {"app": (app, None), "sidecar": (unrequested, None)})
+    data, out = tmp_path / "data", tmp_path / "run"
+
+    _cli("extract-savings-preview", "--file", str(f), "--out", str(data), "--name", "sp", "--min-days", "0")
+    printed = capsys.readouterr().out
+    assert "c/ns/deployment/api/sidecar: skipped (missing k8s.container.cpu.request.desired)" in printed
+    assert sorted(p.name for p in data.rglob("*.parquet")) == ["sp.parquet", "sp.parquet"]
+
+    usage = str((data / "usage" / "sp.parquet").resolve())
+    _cli("compare", "--data", usage, "--out", str(out), "--baselines-only", "--workers", "1")
+    assert sorted(p.name for p in out.iterdir()) == [
+        "compare.csv",
+        "compare.json",
+        "compare.md",
+        "compare_skipped.csv",
+    ]
+    assert pd.read_csv(out / "compare_skipped.csv").empty
+    settings = json.loads((out / "compare.json").read_text())
+    assert (settings["source"], settings["baselines_only"], settings["tune_days"]) == (usage, True, 0.0)
+
+    rows = pd.read_csv(out / "compare.csv")
+    assert set(rows.workload) == {"c/ns/deployment/api/app"}
+    common = {"native_vpa", "hpa_cpu", "requests_as_set", "requests_as_recorded"}
+    assert set(rows[rows.cloud == "aws"].policy) == common | {"eks_resource_optimization"}
+    assert set(rows[rows.cloud == "gcp"].policy) == common | {"gke_autopilot"}
+    assert "forecaster_version" not in rows
+    assert rows.days.unique().tolist() == pytest.approx([n / 1440])
+    assert rows.cpu_capped_pct.unique().tolist() == pytest.approx([0.1])
+    assert rows.recorded_oom_kills.isna().all()
+    by = rows[rows.cloud == "aws"].set_index("policy")
+    assert by.loc[
+        "requests_as_set", ["avg_cpu_request", "avg_replicas", "cpu_above_request_pct"]
+    ].tolist() == [
+        0.5,
+        2.0,
+        0.0,
+    ]
+    assert by.loc["requests_as_recorded", "cpu_throttled_pct"] == pytest.approx(0.1)
+
+    md = (out / "compare.md").read_text()
+    assert "# Benchmark: sp, AWS" in md and "# Benchmark: sp, GCP" in md
+    assert "1 workloads scored (all days), 0 skipped." in md
+    assert "Recorded: OOM kills not recorded; 1 workloads with CPU at 95% or more" in md
