@@ -2916,12 +2916,12 @@ def test_thoras_skips_a_workload_without_forecasts_at_its_forecast_blocks(tmp_pa
 # --- GPU tuning ---------------------------------------------------------------
 
 
-def _hourly_spikes_bundle(path, spike=20):
+def _hourly_spikes_bundle(path, spike=20, serving=6):
     """Six hours of a deployment asked for 10 inferences a second, `spike` in
     minutes 40 to 59 of each hour, on two replicas the cluster ran
     throughout, each on its own 1-GPU g5.xlarge node. Every recorded node
-    took 1 minute to Launched and 3 to Initialized, every pod 3 from
-    PodScheduled to Ready."""
+    took 1 minute to Launched, 3 to Initialized and `serving` to its pod
+    turning Ready (Serving), every pod 3 from PodScheduled to Ready."""
     owner = "ReplicaSet/triton-7d9f8c6b5"
     pods = ("triton-7d9f8c6b5-aaaaa", "triton-7d9f8c6b5-bbbbb")
     transitions, nodes, triton = [], [], []
@@ -2932,23 +2932,23 @@ def _hourly_spikes_bundle(path, spike=20):
             "gpu-preferred",
             "g5.xlarge",
             node=node,
-            created=-10,
-            launched=-9,
-            registered=-8,
-            initialized=-7,
+            created=-4 - serving,
+            launched=-3 - serving,
+            registered=-2 - serving,
+            initialized=-1 - serving,
         )
-        transitions += _pod(pod, owner, node=node, created=-10, scheduled=-7, ready=[(-4, "True")])
+        transitions += _pod(pod, owner, node=node, created=-4 - serving, scheduled=-7, ready=[(-4, "True")])
         nodes.append(_inventory("Node", node, "g5.xlarge", 1, "gpu-preferred", node=node))
         triton += _triton(pod, per_pod, start=0)
     nodepools = [_nodepool("gpu-preferred", 50, ["g5.xlarge"])]
     return _gpu_bundle(path, transitions, triton, minutes=360, nodes=nodes, nodepools=nodepools)
 
 
-def _tuned(tmp_path, *flags, spike=20):
+def _tuned(tmp_path, *flags, spike=20, serving=6):
     """compare --tune-days 0.125 (the first three hours) on
     _hourly_spikes_bundle, with peak forecasts over 15 and 30 minutes made
     every 15, and empty GPU nodes kept 10 minutes."""
-    _, usage = _extract_gpu(tmp_path, _hourly_spikes_bundle(tmp_path / "bundle", spike))
+    _, usage = _extract_gpu(tmp_path, _hourly_spikes_bundle(tmp_path / "bundle", spike, serving))
     out = tmp_path / "run"
     spec = f"{__name__}:peak_forecaster"
     common = ["--data", str(usage), "--out", str(out), "--workers", "1"]
@@ -3074,6 +3074,10 @@ def test_gpu_summary_gives_the_savings_of_each_tuned_profile_against_replicas_as
         "| thoras_savings | $14,688 | $17,625 | $2,938 | 16.7% | 2.5% | 0.0% |\n"
     ) in md
     assert "1 workloads scored (days 0.125 on), 0 skipped." in md
+    assert (
+        "Tuning costs a tuned minReplicas from the first minute Thoras or the HPA changes the replicas, "
+        "as the operator applies it, so over the observed days its cost is a lower bound.\n"
+    ) in md
     hour = _G5_XLARGE * 8760 / 180
     savings = json.loads((run / "compare.json").read_text())["summary"]["savings"]
     assert savings == [
@@ -3101,3 +3105,18 @@ def test_gpu_tuning_by_another_rule_than_replay_is_refused(tmp_path):
     with pytest.raises(SystemExit, match="--tuning coverage is for cpu workloads; gpu tunes by replay"):
         _cli(*argv, "--tune-days", "0.125", "--tuning", "coverage")
     assert not out.exists()
+
+
+def test_gpu_tuning_takes_forecast_blocks_no_shorter_than_the_recorded_time_to_serving(tmp_path):
+    # Nodes took 3 minutes to Initialized but 24 to their pod serving, so a
+    # 15-minute forecast is too short to be a candidate. The simulated nodes
+    # and pods take as long as in the 6-minute bundle; the savings and
+    # balanced profiles take forecasts over 30 minutes made every 30, as
+    # late and as cheap as their 15-minute picks there.
+    rows = pd.read_csv(_tuned(tmp_path, serving=24) / "compare.csv").set_index("policy")
+    picks = rows.loc[["thoras_reliability", "thoras_balanced", "thoras_savings"], _PICKS]
+    assert picks.values.tolist() == [
+        ["balanced", "30m", "15m", "0%", 1, 10.0],
+        ["balanced", "30m", "30m", "0%", 2, 10.0],
+        ["balanced", "30m", "30m", "0%", 1, 10.0],
+    ]

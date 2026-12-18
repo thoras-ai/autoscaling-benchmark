@@ -298,10 +298,12 @@ profile's limit is the share of demand left unmet over the observed minutes:
 Each candidate is simulated to the cutoff on the same fleet; the cheapest
 within the limit wins, or with none, the cheapest of those that leave the
 least unmet. Candidates are each stored `forecast_blocks` at or above the
-recorded node lead time with each `forecast_interval` the forecasts allow up
-to it, `forecast_buffer_percentage` 0-50%, `minReplicas` at the HPA's and at
-the median and most replicas ready, and the HPA target per replica at 50-100%
-of the per-replica throughput. `scaling_behavior.scale_down` is not one, as
+recorded time to serving capacity (NodeClaim created to its first pod
+Ready) with each `forecast_interval` the forecasts allow up to it,
+`forecast_buffer_percentage` 0-50%, `minReplicas` at the HPA's and at the
+median and most replicas ready, and the HPA target per replica at 50-100% of
+the per-replica throughput. As the operator does, a tuned `minReplicas`
+applies once Thoras or the HPA first changes the replicas. `scaling_behavior.scale_down` is not one, as
 Thoras never scales down. The picks are columns of `compare.csv`, and
 `DIR/tuning/<workload>.json` holds each profile's settings at the
 AIScaleTarget's `spec.horizontal` paths, the HPA target apart, with the

@@ -1310,20 +1310,31 @@ def _window(w: Workload, start: int, end: int | None = None) -> Workload:
 
 
 def _lead_time_min(w: Workload) -> int:
-    """The recorded node lead time: median minutes from NodeClaim creation to Initialized."""
-    leads = [
-        c["lead_time_s"]["Initialized"]
-        for c in (w.fleet or {}).get("nodeclaims", [])
-        if c["lead_time_s"]["Initialized"] is not None
+    """The recorded time to serving capacity: the median, over NodeClaims, of
+    minutes from creation to the first pod on the node turning Ready
+    (Serving), or where that pod is missing, to Initialized plus the median
+    recorded pod start time."""
+    f = w.fleet or {}
+    starts = [s["seconds"] for s in f.get("pod_start_s", []) if s["workload"] == w.name] or [
+        s["seconds"] for s in f.get("pod_start_s", [])
     ]
+    start = float(np.median(starts)) if starts else 0.0
+    leads = []
+    for c in f.get("nodeclaims", []):
+        lead = c["lead_time_s"]
+        if lead.get("Serving") is not None:
+            leads.append(lead["Serving"])
+        elif lead["Initialized"] is not None:
+            leads.append(lead["Initialized"] + start)
     return _minutes(float(np.median(leads))) if leads else 0
 
 
 def candidates(w: Workload, out: Path, hpa: HPA, thoras: Thoras, observed: Workload) -> list[Tuning]:
     """The settings `--tune-days` replays, cheapest-looking first: per stored
-    mode, each stored forecast_blocks at or above the recorded node lead time
-    (the longest stored when none is), each forecast_interval the stored
-    forecasts allow up to it, each buffer of BUFFERS, minReplicas at the HPA's
+    mode, each stored forecast_blocks at or above the recorded time to
+    serving capacity (`_lead_time_min`; the longest stored when none is),
+    each forecast_interval the stored forecasts allow up to it, each buffer
+    of BUFFERS, minReplicas at the HPA's
     and at the median and most replicas ready over the observed minutes, and
     each HPA target of TARGETS. scaling_behavior.scale_down is not one:
     Thoras never scales down, so it changes no replicas."""
@@ -1687,6 +1698,10 @@ def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
                     ].map(pct),
                 }
             )
+        )
+        text += (
+            "\nTuning costs a tuned minReplicas from the first minute Thoras or the HPA changes the replicas, "
+            "as the operator applies it, so over the observed days its cost is a lower bound.\n"
         )
     tune_days = getattr(args, "tune_days", 0)
     window = f"days {tune_days:g} on" if tune_days else "all days"
