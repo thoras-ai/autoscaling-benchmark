@@ -1175,13 +1175,15 @@ def _pod(
     return rows
 
 
-def _triton(pod, per_sec, start, model="densenet", ns="ml", every=5):
+def _triton(pod, per_sec, start, model="densenet", ns="ml", every=5, failed=None):
     """gpu_triton_samples rows of one pod and model: cumulative counters
     stamped every `every` minutes from `start`, the inference rate over each
-    interval given per second in `per_sec`."""
-    count, rows = 1000.0, []
+    interval given per second in `per_sec`, and the requests failed in each
+    interval in `failed`."""
+    count, failures, rows = 1000.0, 7.0, []
     for i, rate in enumerate([None, *per_sec]):
         count += 0 if rate is None else rate * every * 60
+        failures += 0 if rate is None or failed is None else failed[i - 1]
         rows.append(
             {
                 "time": _at(start + i * every),
@@ -1193,7 +1195,7 @@ def _triton(pod, per_sec, start, model="densenet", ns="ml", every=5):
                 "inference_count": count,
                 "exec_count": count,
                 "request_success": count,
-                "request_failure": 0.0,
+                "request_failure": 0.0 if failed is None else failures,
                 "queue_duration_us": 0.0,
                 "request_duration_us": 0.0,
             }
@@ -1201,7 +1203,7 @@ def _triton(pod, per_sec, start, model="densenet", ns="ml", every=5):
     return rows
 
 
-def _gpu_bundle(path, transitions, triton, minutes=120):
+def _gpu_bundle(path, transitions, triton, minutes=120, nodes=(), nodepools=(), events=()):
     """An unpacked diagnostics export with GPU collection on."""
     (path / "gpu").mkdir(parents=True)
     options = {
@@ -1213,10 +1215,10 @@ def _gpu_bundle(path, transitions, triton, minutes=120):
     }
     (path / "manifest.json").write_text(json.dumps({"manifestVersion": 1, "options": options}))
     tables = {
-        "gpu_nodes": [],
-        "gpu_nodepools": [],
+        "gpu_nodes": list(nodes),
+        "gpu_nodepools": list(nodepools),
         "gpu_object_transitions": sorted(transitions, key=lambda r: r["transitioned_at"]),
-        "gpu_k8s_events": [],
+        "gpu_k8s_events": list(events),
         "gpu_collection_runs": [],
         "gpu_dcgm_samples": [],
         "gpu_triton_samples": sorted(triton, key=lambda r: r["time"]),
@@ -1313,6 +1315,12 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
         "unmet_demand_pct",
         "unmet_demand_at_peak_pct",
         "avg_replicas",
+        "short_of_capacity_min",
+        "insufficient_capacity_min",
+        "fallback_min",
+        "node_launches",
+        "avg_gpu_nodes",
+        "recorded_failures",
     ]
     by = rows.set_index("workload")
     # 10 inferences a second per ready pod in all but 5 of 120 minutes. In
@@ -1327,6 +1335,12 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "unmet_demand_pct": 100 / 1350,
             "unmet_demand_at_peak_pct": 100 / 250,
             "avg_replicas": 125 / 120,
+            "short_of_capacity_min": 1,
+            "insufficient_capacity_min": 0,
+            "fallback_min": 0,
+            "node_launches": 0,
+            "avg_gpu_nodes": 0.0,
+            "recorded_failures": 0.0,
         }
     )
     assert by.loc["dev/ml/statefulset/embed"].to_dict() == pytest.approx(
@@ -1337,12 +1351,392 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "unmet_demand_pct": 0.0,
             "unmet_demand_at_peak_pct": 0.0,
             "avg_replicas": 1.0,
+            "short_of_capacity_min": 0,
+            "insufficient_capacity_min": 0,
+            "fallback_min": 0,
+            "node_launches": 0,
+            "avg_gpu_nodes": 0.0,
+            "recorded_failures": 0.0,
         }
     )
     md = (out / "compare.md").read_text()
     assert "# Benchmark: gpu-collector, GPU" in md
     assert "| replicas_as_recorded | 2 | 3.7% | 20.0% | 1.02 |" in md
     assert "2 workloads scored (all days), 0 skipped." in md
+
+
+def _nodeclaim(
+    name,
+    pool,
+    instance_type="",
+    capacity_type="on-demand",
+    node="",
+    created=None,
+    launched=None,
+    registered=None,
+    initialized=None,
+    deleting=None,
+):
+    """gpu_object_transitions rows of one Karpenter NodeClaim. Its Ready
+    condition turns True with Initialized. As the collector writes them, the
+    deleted row carries the deletion's start."""
+    attrs = {
+        "nodepool": pool,
+        "instance_type": instance_type,
+        "zone": "us-east-1a",
+        "capacity_type": capacity_type,
+        "node_name": node,
+    }
+
+    def row(transition, minute, condition_type="", status=""):
+        return {
+            "object_kind": "NodeClaim",
+            "object_uid": f"uid-{name}",
+            "object_name": name,
+            "namespace": "",
+            "transition": transition,
+            "condition_type": condition_type,
+            "status": status,
+            "reason": "",
+            "message": "",
+            "transitioned_at": _at(minute),
+            "observed_at": _at(minute),
+            "attributes": attrs,
+        }
+
+    rows = [row("created", created)] if created is not None else []
+    for condition, minute in (
+        ("Launched", launched),
+        ("Registered", registered),
+        ("Initialized", initialized),
+        ("Ready", initialized),
+    ):
+        if minute is not None:
+            rows.append(row("condition", minute, condition, "True"))
+    if deleting is not None:
+        rows += [row("deleting", deleting), row("deleted", deleting)]
+    return rows
+
+
+def _nodepool(name, weight, instance_types=None, generation=1, first_seen=-600):
+    """A gpu_nodepools row: one generation of a NodePool's spec."""
+    requirements = [{"key": "karpenter.sh/capacity-type", "operator": "In", "values": ["on-demand", "spot"]}]
+    if instance_types is not None:
+        requirements.append(
+            {"key": "node.kubernetes.io/instance-type", "operator": "In", "values": instance_types}
+        )
+    spec = {"template": {"spec": {"requirements": requirements}}} | (
+        {"weight": weight} if weight is not None else {}
+    )
+    return {
+        "object_uid": f"uid-{name}",
+        "generation": generation,
+        "name": name,
+        "weight": weight,
+        "spec": spec,
+        "first_seen_at": _at(first_seen),
+        "last_seen_at": _at(first_seen),
+        "deleted_at": None,
+    }
+
+
+def _inventory(kind, name, instance_type, gpu_capacity, pool, node="", started=0):
+    """A gpu_nodes row of a Node or NodeClaim."""
+    return {
+        "object_kind": kind,
+        "object_uid": f"uid-{name}",
+        "name": name,
+        "node_name": node,
+        "provider_id": "",
+        "instance_type": instance_type,
+        "zone": "us-east-1a",
+        "capacity_type": "on-demand",
+        "nodepool": pool,
+        "reservation_id": "",
+        "gpu_capacity": gpu_capacity,
+        "gpu_labels": {},
+        "started_at": _at(started),
+        "ended_at": None,
+        "ended_reason": "",
+        "first_seen_at": _at(started),
+        "last_seen_at": _at(started),
+    }
+
+
+def _event(reason, kind, name, message, count, first, last, ns=""):
+    """A gpu_k8s_events row: one Event, aggregated as Kubernetes keeps it."""
+    return {
+        "event_uid": f"ev-{reason}-{name}-{first}",
+        "source_component": "karpenter" if kind == "NodeClaim" else "default-scheduler",
+        "reporting_controller": "",
+        "type": "Warning",
+        "reason": reason,
+        "message": message,
+        "count": count,
+        "first_seen_at": _at(first),
+        "last_seen_at": _at(last),
+        "event_namespace": ns,
+        "involved_kind": kind,
+        "involved_name": name,
+        "involved_namespace": ns,
+        "involved_uid": f"uid-{name}",
+        "recorded_at": _at(last),
+    }
+
+
+def _capacity_fallback_bundle(path):
+    """A deployment whose second replica, asked for at minute 30, meets an
+    InsufficientCapacityError streak on the preferred GPU pool in minutes 30
+    to 39, waits for a node from the lower-weight fallback pool, serves on it
+    from minute 46 and is deleted at 90. The fallback node goes at 103. The
+    default pool outweighs both but never launches a GPU node."""
+    p1, p2 = "triton-7d9f8c6b5-aaaaa", "triton-7d9f8c6b5-bbbbb"
+    owner = "ReplicaSet/triton-7d9f8c6b5"
+    transitions = [
+        *_nodeclaim(
+            "gpu-a",
+            "gpu-preferred",
+            "g5.xlarge",
+            node="node-a",
+            created=0,
+            launched=1,
+            registered=2,
+            initialized=3,
+        ),
+        *_nodeclaim("gpu-b", "gpu-preferred", created=30, deleting=31),
+        *_nodeclaim(
+            "gpu-c",
+            "gpu-fallback",
+            "g4dn.xlarge",
+            "spot",
+            node="node-c",
+            created=40,
+            launched=41,
+            registered=42,
+            initialized=43,
+            deleting=103,
+        ),
+        *_pod(p1, owner, node="node-a", created=0, scheduled=3, ready=[(6, "True")]),
+        *_pod(p2, owner, node="node-c", created=30, scheduled=43, ready=[(46, "True")], deleting=90),
+    ]
+    nodepools = [
+        _nodepool("default", 100),
+        _nodepool("gpu-preferred", 50, ["g5.xlarge", "g5.2xlarge"]),
+        _nodepool("gpu-fallback", 10, ["g4dn.xlarge"]),
+    ]
+    events = [
+        _event(
+            "InsufficientCapacityError",
+            "NodeClaim",
+            "gpu-b",
+            "Failed to launch node claim, insufficient capacity",
+            count=10,
+            first=30,
+            last=39,
+        ),
+        _event(
+            "FailedScheduling",
+            "Pod",
+            p2,
+            "0/3 nodes are available: 3 Insufficient nvidia.com/gpu.",
+            count=13,
+            first=30,
+            last=42,
+            ns="ml",
+        ),
+        _event(
+            "FailedScheduling",
+            "Pod",
+            p2,
+            "0/3 nodes are available: 3 node(s) had untolerated taint.",
+            count=5,
+            first=50,
+            last=54,
+            ns="ml",
+        ),
+    ]
+    triton = [
+        *_triton(p1, [10] * 24, start=0, failed=[0] * 10 + [3] + [0] * 13),
+        *_triton(p2, [10] * 9, start=45, failed=[2] + [0] * 8),
+    ]
+    return _gpu_bundle(path, transitions, triton, nodepools=nodepools, events=events)
+
+
+def _compare_gpu(tmp_path, bundle):
+    _, usage = _extract_gpu(tmp_path, bundle)
+    out = tmp_path / "run"
+    _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1")
+    return pd.read_csv(out / "compare.csv").set_index("workload")
+
+
+def test_replicas_as_recorded_counts_minutes_short_of_capacity_and_on_fallback(tmp_path):
+    row = _compare_gpu(tmp_path, _capacity_fallback_bundle(tmp_path / "bundle")).loc[
+        "dev/ml/deployment/triton"
+    ]
+    # Pending: the first replica in minutes 0 to 2 until its node is up, the
+    # second in 30 to 42; the preferred pool refused launches in 30 to 39.
+    assert row.short_of_capacity_min == 3 + 13
+    assert row.insufficient_capacity_min == 10
+    # The second replica serves from the fallback pool from 46 until deleted at 90.
+    assert row.fallback_min == 44
+
+
+def test_replicas_as_recorded_counts_node_launches_gpu_nodes_and_failures(tmp_path):
+    rows = _compare_gpu(tmp_path, _capacity_fallback_bundle(tmp_path / "bundle"))
+    assert rows.columns.tolist()[-6:] == [
+        "short_of_capacity_min",
+        "insufficient_capacity_min",
+        "fallback_min",
+        "node_launches",
+        "avg_gpu_nodes",
+        "recorded_failures",
+    ]
+    row = rows.loc["dev/ml/deployment/triton"]
+    # Two nodes launched; the refused claim never was. The preferred node is
+    # billed from minute 1 to the end, the fallback one from 41 until 103.
+    assert row.node_launches == 2
+    assert row.avg_gpu_nodes == pytest.approx((119 + 62) / 120)
+    assert row.recorded_failures == pytest.approx(3 + 2)
+
+
+def test_extract_gpu_collector_keeps_gpu_nodes_and_capacity_errors_per_minute(tmp_path):
+    _, usage = _extract_gpu(tmp_path, _capacity_fallback_bundle(tmp_path / "bundle"))
+    u = pd.read_parquet(usage)
+    assert u["recorded_gpu_nodes/gpu-preferred/g5.xlarge"].tolist() == [0] + [1] * 119
+    assert u["recorded_gpu_nodes/gpu-fallback/g4dn.xlarge"].tolist() == [0] * 41 + [1] * 62 + [0] * 17
+    # 10 refusals over minutes 30 to 39, on a claim that never launched and
+    # so never got an instance type.
+    assert u["recorded_insufficient_capacity/gpu-preferred/"].tolist() == [0.0] * 30 + [1.0] * 10 + [0.0] * 80
+    # 13 FailedScheduling for a GPU over minutes 30 to 42; one for a taint is not a capacity error.
+    assert u.recorded_failed_scheduling.tolist() == [0.0] * 30 + [1.0] * 13 + [0.0] * 77
+    assert u.recorded_fallback_replicas.tolist() == [0] * 46 + [1] * 44 + [0] * 30
+
+
+def _reweighted_pool_bundle(path):
+    """One replica serving from minute 4 on the gpu-b pool, weighted below
+    gpu-a until gpu-b's second generation, seen at minute 60, raises its
+    weight above gpu-a's and allows a second instance type."""
+    transitions = [
+        *_nodeclaim("gpu-a1", "gpu-a", created=10, deleting=11),
+        *_nodeclaim(
+            "gpu-b1",
+            "gpu-b",
+            "g4dn.xlarge",
+            node="node-b",
+            created=0,
+            launched=1,
+            registered=2,
+            initialized=3,
+        ),
+        *_pod(
+            "triton-7d9f8c6b5-aaaaa",
+            "ReplicaSet/triton-7d9f8c6b5",
+            node="node-b",
+            created=0,
+            scheduled=3,
+            ready=[(4, "True")],
+        ),
+    ]
+    nodepools = [
+        _nodepool("gpu-a", 50, ["g5.xlarge"]),
+        _nodepool("gpu-b", 10, ["g4dn.xlarge"]),
+        _nodepool("gpu-b", 100, ["g4dn.xlarge", "g4dn.2xlarge"], generation=2, first_seen=60),
+    ]
+    triton = _triton("triton-7d9f8c6b5-aaaaa", [10] * 24, start=0)
+    return _gpu_bundle(path, transitions, triton, nodepools=nodepools)
+
+
+def test_node_pool_weights_and_instance_types_follow_the_generation_in_effect(tmp_path):
+    bundle = _reweighted_pool_bundle(tmp_path / "bundle")
+    row = _compare_gpu(tmp_path, bundle).loc["dev/ml/deployment/triton"]
+    assert row.fallback_min == 60 - 4
+    fleet = json.loads((tmp_path / "data" / "fleet" / "gpu-collector.json").read_text())
+    assert fleet["nodepools"] == [
+        {
+            "name": "gpu-a",
+            "generation": 1,
+            "weight": 50,
+            "instance_types": ["g5.xlarge"],
+            "from": _at(-600),
+            "until": None,
+        },
+        {
+            "name": "gpu-b",
+            "generation": 1,
+            "weight": 10,
+            "instance_types": ["g4dn.xlarge"],
+            "from": _at(-600),
+            "until": _at(60),
+        },
+        {
+            "name": "gpu-b",
+            "generation": 2,
+            "weight": 100,
+            "instance_types": ["g4dn.xlarge", "g4dn.2xlarge"],
+            "from": _at(60),
+            "until": None,
+        },
+    ]
+
+
+def test_gpu_capacity_comes_from_node_rows_only(tmp_path):
+    """Each Node advertises 4 time-sliced GPUs; its NodeClaim showed 1 before
+    the device plugin registered, and g5.2xlarge was only ever a NodeClaim."""
+    nodes = [
+        _inventory("NodeClaim", "gpu-a", "g5.xlarge", 1, "gpu-preferred", node="node-a"),
+        _inventory("Node", "node-a", "g5.xlarge", 4, "gpu-preferred", node="node-a"),
+        _inventory("NodeClaim", "gpu-c", "g4dn.xlarge", 1, "gpu-fallback", node="node-c", started=40),
+        _inventory("Node", "node-c", "g4dn.xlarge", 4, "gpu-fallback", node="node-c", started=41),
+        _inventory("NodeClaim", "gpu-d", "g5.2xlarge", 1, "gpu-preferred", started=50),
+    ]
+    bundle = _capacity_fallback_bundle(tmp_path / "bundle")
+    (bundle / "gpu" / "gpu_nodes.jsonl").write_text("".join(json.dumps(r) + "\n" for r in nodes))
+    _extract_gpu(tmp_path, bundle)
+    fleet = json.loads((tmp_path / "data" / "fleet" / "gpu-collector.json").read_text())
+    assert fleet["gpu_capacity"] == {"g5.xlarge": 4, "g4dn.xlarge": 4}
+    assert fleet["gpu_request"] == {"dev/ml/deployment/triton": 1}
+
+
+def test_extract_gpu_collector_records_node_lead_times_pod_starts_and_scale_down_delay(tmp_path):
+    _extract_gpu(tmp_path, _capacity_fallback_bundle(tmp_path / "bundle"))
+    fleet = json.loads((tmp_path / "data" / "fleet" / "gpu-collector.json").read_text())
+    never = {"Launched": None, "Registered": None, "Initialized": None, "Serving": None}
+    # Each node's stages a minute apart from its NodeClaim's creation, and
+    # Serving when the first replica on it turned Ready. The fallback node
+    # went 12 minutes after its last replica was deleted, at 91.
+    assert fleet["nodeclaims"] == [
+        {
+            "name": "gpu-a",
+            "nodepool": "gpu-preferred",
+            "instance_type": "g5.xlarge",
+            "capacity_type": "on-demand",
+            "node_name": "node-a",
+            "lead_time_s": {"Launched": 60, "Registered": 120, "Initialized": 180, "Serving": 360},
+            "scale_down_delay_s": None,
+        },
+        {
+            "name": "gpu-b",
+            "nodepool": "gpu-preferred",
+            "instance_type": "",
+            "capacity_type": "on-demand",
+            "node_name": "",
+            "lead_time_s": never,
+            "scale_down_delay_s": None,
+        },
+        {
+            "name": "gpu-c",
+            "nodepool": "gpu-fallback",
+            "instance_type": "g4dn.xlarge",
+            "capacity_type": "spot",
+            "node_name": "node-c",
+            "lead_time_s": {"Launched": 60, "Registered": 120, "Initialized": 180, "Serving": 360},
+            "scale_down_delay_s": 720,
+        },
+    ]
+    assert fleet["pod_start_s"] == [
+        {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-aaaaa", "seconds": 360},
+        {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-bbbbb", "seconds": 960},
+    ]
 
 
 def _compare_runs(tmp_path):
@@ -1550,7 +1944,7 @@ def test_a_triton_counter_reset_is_neither_negative_nor_dropped_demand(tmp_path)
     table, usage = _extract_gpu(tmp_path, _restart_bundle(tmp_path / "bundle"))
     u = pd.read_parquet(usage)
     assert u.demand.tolist() == [10.0] * 40
-    assert u.recorded_request_failures.tolist() == pytest.approx([0.4] * 40)
+    assert u.recorded_failures.tolist() == pytest.approx([0.4] * 40)
     assert pd.read_parquet(table).recorded_failures.tolist() == pytest.approx([16.0])
 
 
@@ -1587,11 +1981,15 @@ def _with_runs(bundle, runs):
 
 
 def _gap_bundle(path):
-    """Six hours of one pod at 10 inferences a second. The Triton pass at
-    minute 30 errors, the DCGM pass at 60 is missing and the pass at 90 finds
-    the store over its cap, so the Triton samples of 30 and 90 are absent."""
+    """Six hours of one pod at 10 inferences a second, and a second pod
+    pending in minutes 25 to 34. The Triton pass at minute 30 errors, the DCGM
+    pass at 60 is missing and the pass at 90 finds the store over its cap, so
+    the Triton samples of 30 and 90 are absent."""
     triton = [r for r in _triton("triton-0", [10] * 72, start=0) if r["time"] not in (_at(30), _at(90))]
-    transitions = _pod("triton-0", "StatefulSet/triton", created=0, scheduled=0, ready=[(0, "True")])
+    transitions = [
+        *_pod("triton-0", "StatefulSet/triton", created=0, scheduled=0, ready=[(0, "True")]),
+        *_pod("triton-1", "StatefulSet/triton", created=25, scheduled=35),
+    ]
     runs = _runs(360, errored={("triton", 30)}, missing={("dcgm", 60)}, paused={90})
     return _with_runs(_gpu_bundle(path, transitions, triton, minutes=360), runs)
 
@@ -1608,6 +2006,7 @@ def test_collection_gaps_and_storage_pauses_are_gaps_not_zero_demand(tmp_path):
     _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1")
     row = pd.read_csv(out / "compare.csv").iloc[0]
     assert (row.unmet_demand_pct, row.avg_replicas) == (0.0, 1.0)
+    assert row.short_of_capacity_min == 5  # minutes 30 to 34; 25 to 29 are in the gap
 
 
 def _queueing_bundle(path):
