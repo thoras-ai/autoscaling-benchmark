@@ -82,7 +82,8 @@ each NodePool generation's weight, allowed instance types and when it was in
 effect; each NodeClaim's pool, instance type, capacity type, lead time from
 its creation to each stage, and node scale-down delay (its last GPU pod
 deleted to its deletion, the effect of Karpenter `consolidateAfter`); and pod
-start times, created to Ready.
+start times, PodScheduled to Ready (created to Ready without PodScheduled),
+so that a wait for a node is not counted in them.
 
 `compare` scores the `replicas_as_recorded` policy, the replicas the cluster
 ran, over the minutes outside gaps. A replica serves up to the per-replica throughput, by default the 95th
@@ -104,7 +105,7 @@ bundled gpu_prices.json (EC2 on-demand, us-east-1, as the Thoras product
 prices nodes), with any `--gpu-prices` file's instance types in their place;
 a workload on an unpriced instance type is skipped.
 
-With `--policies` asking for it, `compare` also scores `hpa_inference`, an
+`compare` also scores `hpa_inference` (`--policies` picks the policies), an
 HPA/KEDA-style scaler on inference rate per replica (`HPA`), on a GPU fleet
 simulated minute by minute over the recording's grid (`_Fleet`). It starts
 from the nodes billed and the replicas ready in the first minute. Each
@@ -485,9 +486,11 @@ def _fleet(claims, pools, nodes, pods, workload_of) -> dict:
             serving[node] = min(serving.get(node, ready), ready)
         if node and gone is not None:
             last_pod_deleted[node] = max(last_pod_deleted.get(node, gone), gone)
-        if created is not None and ready is not None:
+        since = _time(rows, "condition", "PodScheduled")
+        since = created if since is None else since
+        if since is not None and ready is not None and ready >= since:
             starts.append(
-                {"workload": w, "pod": rows.object_name.iloc[0], "seconds": (ready - created).total_seconds()}
+                {"workload": w, "pod": rows.object_name.iloc[0], "seconds": (ready - since).total_seconds()}
             )
         if w and (n := _attribute(rows, "request/nvidia.com/gpu")):
             requests[w] = max(requests.get(w, 0), int(n))
@@ -1093,11 +1096,14 @@ class _Fleet:
         return ran, table[NODE_COLUMNS]
 
 
+POLICIES = ("replicas_as_recorded", "hpa_inference")
+
+
 def compare(
     w: Workload,
     out: Path,
     gpu_prices: str | None = None,
-    policies: list[str] = ("replicas_as_recorded",),
+    policies: list[str] = POLICIES,
     seed: int = 0,
     per_replica_throughput: float | None = None,
     per_replica_throughput_file: str | None = None,
@@ -1105,35 +1111,43 @@ def compare(
     hpa: dict | None = None,
     **_,
 ) -> list[dict]:
-    """replicas_as_recorded, and with `policies` asking for it hpa_inference
-    on a fleet simulated from the recording, when the recording has what the
-    simulator needs. The simulated
-    nodes are written to OUT/nodes/<workload>.parquet, a row per node and
+    """The GPU policies in `policies`. hpa_inference runs on a fleet simulated
+    from the recording, when the recording has what the simulator needs, and
+    its nodes are written to OUT/nodes/<workload>.parquet, a row per node and
     minute billed or serving, as extraction writes the recorded ones."""
     price = prices(gpu_prices)
     throughput = _throughput(w, per_replica_throughput, per_replica_throughput_file)
-    recorded_nodes = w.nodes if w.nodes is not None else pd.DataFrame(columns=NODE_COLUMNS)
-    fleet = _Fleet(w, seed, node_scale_down_delay_min)
-    if "hpa_inference" not in policies or fleet.missing:
-        return [_scores(w, "replicas_as_recorded", w.recorded, recorded_nodes, throughput, price)]
     sampled = w.usage.demand.notna().to_numpy()
-    extra = {
-        "queue_ms_per_request": w.recorded.queue_us[sampled].sum() / w.recorded.requests[sampled].sum() / 1000
-    }
-    start = w.recorded.iloc[0]
-    ready0 = int(start.ready_replicas)
-    desired = HPA(**(hpa or {})).replicas(
-        w.usage.demand.to_numpy(dtype=float), throughput, ready0 + int(start.pending_replicas)
-    )
-    ran, nodes = fleet.run(desired, ready0)
-    (out / "nodes").mkdir(exist_ok=True)
-    nodes.assign(workload=w.name, policy="hpa_inference")[["workload", "policy", *NODE_COLUMNS]].to_parquet(
-        out / "nodes" / f"{w.name.replace('/', '__')}.parquet", index=False
-    )
-    return [
-        _scores(w, "replicas_as_recorded", w.recorded, recorded_nodes, throughput, price, **extra),
-        _scores(w, "hpa_inference", ran, nodes, throughput, price, **extra),
-    ]
+    requests = w.recorded.requests[sampled].sum()
+    queue = w.recorded.queue_us[sampled].sum() / requests / 1000 if requests else np.nan
+    rows = []
+    if "replicas_as_recorded" in policies:
+        recorded_nodes = w.nodes if w.nodes is not None else pd.DataFrame(columns=NODE_COLUMNS)
+        rows.append(
+            _scores(
+                w,
+                "replicas_as_recorded",
+                w.recorded,
+                recorded_nodes,
+                throughput,
+                price,
+                queue_ms_per_request=queue,
+            )
+        )
+    fleet = _Fleet(w, seed, node_scale_down_delay_min)
+    if "hpa_inference" in policies and not fleet.missing:
+        start = w.recorded.iloc[0]
+        ready0 = int(start.ready_replicas)
+        desired = HPA(**(hpa or {})).replicas(
+            w.usage.demand.to_numpy(dtype=float), throughput, ready0 + int(start.pending_replicas)
+        )
+        ran, nodes = fleet.run(desired, ready0)
+        (out / "nodes").mkdir(exist_ok=True)
+        nodes.assign(workload=w.name, policy="hpa_inference")[
+            ["workload", "policy", *NODE_COLUMNS]
+        ].to_parquet(out / "nodes" / f"{w.name.replace('/', '__')}.parquet", index=False)
+        rows.append(_scores(w, "hpa_inference", ran, nodes, throughput, price, queue_ms_per_request=queue))
+    return rows
 
 
 def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
@@ -1201,7 +1215,6 @@ def add_commands(sub) -> None:
     e.set_defaults(fn=cmd_extract_gpu_collector)
 
 
-POLICIES = ("replicas_as_recorded", "hpa_inference")
 HPA_FLAGS = {
     "target_utilization": (float, "Target inference rate per replica, a share of the per-replica throughput"),
     "lag_min": (int, "Minutes between demand and the metric the scaler reads"),
@@ -1218,8 +1231,8 @@ def add_arguments(command: str, p) -> None:
     g = p.add_argument_group("GPU sources")
     g.add_argument(
         "--policies",
-        default="replicas_as_recorded",
-        help=f"Comma-separated, of {', '.join(POLICIES)}; simulated policies need the recorded GPU fleet",
+        default=",".join(POLICIES),
+        help="Comma-separated GPU policies to score; simulated ones need the recorded GPU fleet",
     )
     g.add_argument("--seed", type=int, default=0, help="Seed of the simulated lead-time and pod-start draws")
     g.add_argument(

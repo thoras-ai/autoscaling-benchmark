@@ -262,7 +262,7 @@ of the instance types it lists, by cloud, in the same layout:
 `{"aws": {"types": {"g5.xlarge": 1.006}}}`. A workload on an unpriced instance
 type is skipped.
 
-`compare --policies replicas_as_recorded,hpa_inference` also replays an
+On GPU sources `compare` also scores `hpa_inference`, which replays an
 HPA/KEDA-style scaler on inference rate on a GPU fleet simulated minute by
 minute from the recording: nodes from the highest-weight pool that fits,
 lead times and pod start times drawn from the recorded ones (`--seed`),
@@ -272,7 +272,7 @@ recorded node scale-down delay (`--node-scale-down-delay-min` to override).
 Its nodes per minute go to `DIR/nodes/`, and both policies are scored the
 same way. `--per-replica-throughput` and `--per-replica-throughput-file`
 (CSV `workload,per_replica_throughput`) replace the estimate; the `--hpa-*`
-options set the scaler.
+options set the scaler, and `--policies` picks the policies scored.
 
 ## Equal-cost and equal-size comparisons
 

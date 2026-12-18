@@ -1322,6 +1322,7 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
         "policy",
         "days",
         "per_replica_throughput",
+        "queue_ms_per_request",
         "unmet_demand_pct",
         "unmet_demand_at_peak_pct",
         "avg_replicas",
@@ -1346,6 +1347,7 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "policy": "replicas_as_recorded",
             "days": 120 / 1440,
             "per_replica_throughput": 10.0,
+            "queue_ms_per_request": 0.0,
             "unmet_demand_pct": 100 / 1350,
             "unmet_demand_at_peak_pct": 100 / 250,
             "avg_replicas": 125 / 120,
@@ -1365,6 +1367,7 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "policy": "replicas_as_recorded",
             "days": 120 / 1440,
             "per_replica_throughput": 2.0,
+            "queue_ms_per_request": 0.0,
             "unmet_demand_pct": 0.0,
             "unmet_demand_at_peak_pct": 0.0,
             "avg_replicas": 1.0,
@@ -1587,7 +1590,8 @@ def _compare_gpu(tmp_path, bundle):
     _, usage = _extract_gpu(tmp_path, bundle)
     out = tmp_path / "run"
     _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1")
-    return pd.read_csv(out / "compare.csv").set_index("workload")
+    rows = pd.read_csv(out / "compare.csv")
+    return rows[rows.policy == "replicas_as_recorded"].set_index("workload")
 
 
 def test_replicas_as_recorded_counts_minutes_short_of_capacity_and_on_fallback(tmp_path):
@@ -1755,8 +1759,8 @@ def test_extract_gpu_collector_records_node_lead_times_pod_starts_and_scale_down
         },
     ]
     assert fleet["pod_start_s"] == [
-        {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-aaaaa", "seconds": 360},
-        {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-bbbbb", "seconds": 960},
+        {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-aaaaa", "seconds": 180},
+        {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-bbbbb", "seconds": 180},
     ]
 
 
@@ -2188,6 +2192,11 @@ def _idle_node_after_peak_bundle(
     return _gpu_bundle(path, transitions, triton, nodes=nodes, nodepools=[_nodepool("gpu", 10)])
 
 
+def _recorded(run):
+    rows = pd.read_csv(run / "compare.csv")
+    return rows[rows.policy == "replicas_as_recorded"]
+
+
 def _compare_gpu_run(tmp_path, bundle, *extra):
     _, usage = _extract_gpu(tmp_path, bundle)
     out = tmp_path / "run"
@@ -2197,7 +2206,7 @@ def _compare_gpu_run(tmp_path, bundle, *extra):
 
 def test_replicas_as_recorded_costs_billed_gpu_nodes_and_counts_idle_gpu_hours(tmp_path):
     out = _compare_gpu_run(tmp_path, _idle_node_after_peak_bundle(tmp_path / "bundle"))
-    row = pd.read_csv(out / "compare.csv").set_index("workload").loc["dev/ml/deployment/triton"]
+    row = _recorded(out).set_index("workload").loc["dev/ml/deployment/triton"]
     # node-a billed all 120 minutes, node-b from 21 until 75: 54 minutes.
     assert row.cost_per_year == pytest.approx((120 * _G5_XLARGE + 54 * _G5_2XLARGE) / 120 * 8760)
     # node-b's GPU is held by no serving replica in minutes 21 to 29 and 60 to 74.
@@ -2240,15 +2249,13 @@ def test_reserved_and_spot_nodes_are_priced_on_demand_and_counted(tmp_path):
 
 def test_a_gpu_source_is_scored_on_the_cloud_its_nodes_ran_on(tmp_path):
     out = _compare_gpu_run(tmp_path / "aws", _idle_node_after_peak_bundle(tmp_path / "aws" / "bundle"))
-    assert pd.read_csv(out / "compare.csv").cloud.tolist() == ["aws"]
+    assert _recorded(out).cloud.tolist() == ["aws"]
 
     prices = _price_file(tmp_path / "prices.json", {"gcp": {"g2-standard-4": 0.7, "g2-standard-8": 0.85}})
     bundle = _idle_node_after_peak_bundle(
         tmp_path / "gcp" / "bundle", base_type="g2-standard-4", peak_type="g2-standard-8"
     )
-    rows = pd.read_csv(
-        _compare_gpu_run(tmp_path / "gcp", bundle, "--gpu-prices", str(prices)) / "compare.csv"
-    )
+    rows = _recorded(_compare_gpu_run(tmp_path / "gcp", bundle, "--gpu-prices", str(prices)))
     assert rows.cloud.tolist() == ["gcp"]
     assert rows.cost_per_year.tolist() == pytest.approx([(120 * 0.7 + 54 * 0.85) / 120 * 8760])
 
@@ -2270,14 +2277,16 @@ def test_gpu_prices_are_refused_on_a_cpu_source(tmp_path):
     assert not (tmp_path / "run").exists()
 
 
-def _fleet_bundle(path, claims=(), events=(), queue_ms=0.0):
+def _fleet_bundle(path, claims=(), events=(), queue_ms=0.0, node_wait=3, first_scheduled=True):
     """A deployment asked for 10 inferences a second, 20 in minutes 40 to 59,
     on 1-GPU nodes from two pools: gpu-preferred (weight 50, g5.xlarge) and
     gpu-fallback (weight 10, g4dn.xlarge). Its first replica serves
-    throughout on node-a. A second, created at 20 and Ready at 26 on node-b,
-    is deleted at 60, and node-b goes 10 minutes later. Every recorded node
-    took 1 minute to Launched and 3 to Initialized, every pod 6 to Ready.
-    Each request waits `queue_ms` in Triton's queue."""
+    throughout on node-a. A second waits `node_wait` minutes for node-b,
+    Initialized at 23, is scheduled there and Ready at 26, and is deleted at
+    60; node-b goes 10 minutes later. Every recorded node took 1 minute to
+    Launched and 3 to Initialized, and every pod 3 from PodScheduled to Ready
+    (the first's PodScheduled is left out with `first_scheduled` false). Each
+    request waits `queue_ms` in Triton's queue."""
     p1, p2 = "triton-7d9f8c6b5-aaaaa", "triton-7d9f8c6b5-bbbbb"
     owner = "ReplicaSet/triton-7d9f8c6b5"
     transitions = [
@@ -2302,8 +2311,17 @@ def _fleet_bundle(path, claims=(), events=(), queue_ms=0.0):
             initialized=23,
             deleting=71,
         ),
-        *_pod(p1, owner, node="node-a", created=-10, scheduled=-7, ready=[(-4, "True")]),
-        *_pod(p2, owner, node="node-b", created=20, scheduled=23, ready=[(26, "True")], deleting=60),
+        *_pod(
+            p1,
+            owner,
+            node="node-a",
+            created=-10,
+            scheduled=-7 if first_scheduled else None,
+            ready=[(-4, "True")],
+        ),
+        *_pod(
+            p2, owner, node="node-b", created=23 - node_wait, scheduled=23, ready=[(26, "True")], deleting=60
+        ),
         *claims,
     ]
     nodes = [
@@ -2328,9 +2346,7 @@ def _simulated(tmp_path, bundle, *flags, runs=("run",)):
     _, usage = _extract_gpu(tmp_path, bundle)
     for run in runs:
         argv = ["compare", "--data", str(usage), "--out", str(tmp_path / run), "--workers", "1"]
-        _cli(
-            *argv, "--policies", "replicas_as_recorded,hpa_inference", "--hpa-target-utilization", "1", *flags
-        )
+        _cli(*argv, "--hpa-target-utilization", "1", *flags)
     return [tmp_path / run for run in runs]
 
 
@@ -2351,22 +2367,22 @@ def test_hpa_inference_launches_a_node_and_removes_it_after_the_recorded_scale_d
     (run,) = _simulated(tmp_path, _fleet_bundle(tmp_path / "bundle"))
     # Demand doubles at 40; a minute later the HPA asks for a second replica,
     # whose node is billed from 42 (Launched), takes it at 44 (Initialized)
-    # and serves from 50. Demand halves at 60; the HPA holds 2 until 66, then
+    # and serves from 47. Demand halves at 60; the HPA holds 2 until 66, then
     # the node is empty and goes 10 minutes later, the recorded delay.
     assert _nodes(run) == [1] * 42 + [2] * 34 + [1] * 44
-    assert _nodes(run, "serving") == [1] * 50 + [2] * 16 + [1] * 54
+    assert _nodes(run, "serving") == [1] * 47 + [2] * 19 + [1] * 54
     assert _scores(run).to_dict() == pytest.approx(
         {
             "policy": "hpa_inference",
             "days": 120 / 1440,
             "per_replica_throughput": 10.0,
             "queue_ms_per_request": 0.0,
-            "unmet_demand_pct": 100 / 1400,
-            "unmet_demand_at_peak_pct": 100 / 400,
-            "avg_replicas": (120 + 16) / 120,
+            "unmet_demand_pct": 70 / 1400,
+            "unmet_demand_at_peak_pct": 70 / 400,
+            "avg_replicas": (120 + 19) / 120,
             "cloud": "aws",
             "cost_per_year": (120 + 34) * _G5_XLARGE / 120 * 8760,
-            "idle_gpu_hours": (34 - 16) / 60,
+            "idle_gpu_hours": (34 - 19) / 60,
             "spot_or_reserved_nodes": 0,
             "short_of_capacity_min": 3,
             "insufficient_capacity_min": 0,
@@ -2401,14 +2417,14 @@ def test_hpa_inference_falls_back_to_the_lower_weight_pool_in_a_recorded_capacit
     (run,) = _simulated(tmp_path, bundle)
     # Asked for at 41, the second replica finds both pools refusing launches
     # until the fallback pool takes one at 45. Its node is billed from 46 and
-    # takes the replica at 48, which serves from 54 until the HPA drops it
+    # takes the replica at 48, which serves from 51 until the HPA drops it
     # at 66; the node goes 10 minutes later.
     assert _nodes(run, instance_type="g4dn.xlarge") == [0] * 46 + [1] * 30 + [0] * 44
-    assert _nodes(run, "serving", instance_type="g4dn.xlarge") == [0] * 54 + [1] * 12 + [0] * 54
+    assert _nodes(run, "serving", instance_type="g4dn.xlarge") == [0] * 51 + [1] * 15 + [0] * 54
     row = _scores(run)
     assert row.short_of_capacity_min == 7
     assert row.insufficient_capacity_min == 5
-    assert row.fallback_min == 12
+    assert row.fallback_min == 15
     assert row.node_launches == 1
 
 
@@ -2457,16 +2473,32 @@ def test_per_replica_throughput_sets_the_replicas_demand_needs_and_queue_time_is
     assert _scores(filed).avg_replicas == 1.0
 
 
-def test_hpa_inference_is_asked_for_and_needs_a_recorded_gpu_fleet(tmp_path):
+def test_hpa_inference_needs_a_recorded_gpu_fleet_and_policies_are_checked(tmp_path):
     _, usage = _extract_gpu(tmp_path, _rollout_bundle(tmp_path / "bundle"))
     out = tmp_path / "run"
     argv = ["compare", "--data", str(usage), "--out", str(out), "--workers", "1"]
     with pytest.raises(SystemExit, match="unknown GPU policy hpa"):
         _cli(*argv, "--policies", "hpa")
-    _cli(*argv, "--policies", "replicas_as_recorded,hpa_inference")
+    _cli(*argv)
     assert set(pd.read_csv(out / "compare.csv").policy) == {"replicas_as_recorded"}
     assert not (out / "nodes").exists()
     assert (
         "hpa_inference not simulated for 2 workloads without a recorded GPU fleet"
         in (out / "compare.md").read_text()
     )
+
+
+def test_a_pod_start_runs_from_scheduling_so_a_wait_for_a_node_counts_once(tmp_path):
+    # The second recorded replica waited 13 minutes for its node: 16 from
+    # created to Ready, 3 from PodScheduled.
+    (run,) = _simulated(tmp_path, _fleet_bundle(tmp_path / "bundle", node_wait=13))
+    fleet = json.loads((tmp_path / "data" / "fleet" / "gpu-collector.json").read_text())
+    assert [s["seconds"] for s in fleet["pod_start_s"]] == [180, 180]
+    # The simulated replica serves 3 minutes after its node is Initialized at 44.
+    assert _nodes(run, "serving") == [1] * 47 + [2] * 19 + [1] * 54
+
+    _extract_gpu(
+        tmp_path / "unscheduled", _fleet_bundle(tmp_path / "unscheduled" / "bundle", first_scheduled=False)
+    )
+    fleet = json.loads((tmp_path / "unscheduled" / "data" / "fleet" / "gpu-collector.json").read_text())
+    assert [s["seconds"] for s in fleet["pod_start_s"]] == [360, 180]  # created to Ready without PodScheduled
