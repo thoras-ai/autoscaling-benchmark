@@ -95,7 +95,13 @@ and the average ready replicas. It also scores minutes with replicas pending (`s
 while a launch was refused for capacity (`insufficient_capacity_min`),
 minutes with a replica on fallback (`fallback_min`), `node_launches`,
 `avg_gpu_nodes` billed and the `recorded_failures`; the node scores are 0
-on a source that recorded no GPU NodeClaims.
+on a source that recorded no GPU NodeClaims. Recovery time runs from the
+first unserved minute at or after a capacity error (a launch refused for
+capacity, as recorded or as the policy met it) to the first minute serving
+full demand again; `recovery_p50_min` and `recovery_p90_min` are its median
+and 90th percentile, empty without such an episode. `underprovisioned_min`,
+on `replicas_as_recorded` only, counts the minutes flagged by queue time,
+where unmet demand is a lower bound.
 
 Every workload is also costed at GPU node prices (`fleet_scores`):
 `cost_per_year`, `idle_gpu_hours`, the `cloud` its nodes ran on and
@@ -125,6 +131,12 @@ per minute, billed or serving, are written to OUT/nodes/<workload>.parquet.
 The per-replica throughput comes from `--per-replica-throughput-file`, else
 `--per-replica-throughput`, else the estimate, with the recorded queue time
 per request (`queue_ms_per_request`) beside it.
+
+The summary gives each policy's scores, and each workload's, against
+`replicas_as_recorded`: cost per year as a change from it on the same
+workloads, beside unmet demand, minutes short of capacity and on fallback,
+idle GPU-hours and recovery times. Policies are taken from the rows, so a new
+one needs no change here.
 """
 
 from __future__ import annotations
@@ -1174,6 +1186,22 @@ def compare(
     return rows
 
 
+def _pct(v) -> str:
+    return "" if pd.isna(v) else f"{v:.1%}"
+
+
+def _whole(v, missing="") -> str:
+    return missing if pd.isna(v) else f"{v:.0f}"
+
+
+def _vs_recorded(df: pd.DataFrame, by: list[str]) -> pd.Series:
+    """Each group's cost per year against replicas_as_recorded's on the same workloads."""
+    recorded = df[df.policy == "replicas_as_recorded"].set_index("workload").cost_per_year
+    cost = df.assign(recorded=df.workload.map(recorded)).groupby(by, sort=False)
+    ratio = cost.cost_per_year.sum() / cost.recorded.sum(min_count=1).replace(0, np.nan) - 1
+    return ratio.map(lambda v: "" if pd.isna(v) else f"{v:+.1%}")
+
+
 def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
     g = df.groupby("policy", sort=False)
     summary = pd.DataFrame(
@@ -1186,7 +1214,39 @@ def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
     )
     summary["cost per year"] = g.cost_per_year.sum().map("${:,.0f}".format)
     summary["idle GPU-hours"] = g.idle_gpu_hours.sum(min_count=1).map("{:,.1f}".format)
+    summary["cost vs replicas_as_recorded"] = _vs_recorded(df, ["policy"])
+    summary["short of capacity min"] = g.short_of_capacity_min.sum().map(_whole)
+    summary["fallback min"] = g.fallback_min.sum().map(_whole)
+    for p in ("p50", "p90"):
+        summary[f"recovery {p} min"] = g[f"recovery_{p}_min"].median().map(lambda v: _whole(v, "none"))
     text = f"# Benchmark: {workloads.describe(args.data)}, GPU\n\n" + md_table(summary.reset_index())
+    per = pd.DataFrame(
+        {
+            "workload": df.workload,
+            "policy": df.policy,
+            "unmet demand": df.unmet_demand_pct.map(_pct),
+            "unmet demand at peak": df.unmet_demand_at_peak_pct.map(_pct),
+            "underprovisioned min": df.underprovisioned_min.map(_whole),
+            "per-replica throughput": df.per_replica_throughput.map("{:.1f}".format),
+            "queue ms per request": df.queue_ms_per_request.map(lambda v: "" if pd.isna(v) else f"{v:.1f}"),
+            "short of capacity min": df.short_of_capacity_min.map(_whole),
+            "fallback min": df.fallback_min.map(_whole),
+            "idle GPU-hours": df.idle_gpu_hours.map(lambda v: "" if pd.isna(v) else f"{v:,.1f}"),
+            "cost per year": df.cost_per_year.map("${:,.0f}".format),
+            "cost vs replicas_as_recorded": _vs_recorded(df, ["workload", "policy"])
+            .reindex(pd.MultiIndex.from_frame(df[["workload", "policy"]]))
+            .to_numpy(),
+            "recovery p50 min": df.recovery_p50_min.map(lambda v: _whole(v, "none")),
+            "recovery p90 min": df.recovery_p90_min.map(lambda v: _whole(v, "none")),
+        }
+    )
+    text += "\n## Per workload\n\n" + md_table(per)
+    text += (
+        "\nPer-replica throughput is the inference rate one replica is taken to serve; queue ms per request, "
+        "as recorded, checks that replicas were saturated at it. Underprovisioned minutes are those whose "
+        "recorded queue time per request was above the threshold: inference_count is served demand, so in "
+        "those minutes demand and unmet demand are understated.\n"
+    )
     text += f"\n{df.workload.nunique()} workloads scored (all days), {len(skipped)} skipped.\n"
     nodes = int(df.drop_duplicates("workload").spot_or_reserved_nodes.sum())
     text += f"{nodes} spot or reserved GPU nodes priced on-demand.\n"

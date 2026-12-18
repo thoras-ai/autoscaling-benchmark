@@ -2584,3 +2584,70 @@ def test_recovery_runs_from_the_first_unserved_minute_after_a_capacity_error_to_
     # minutes later (1 to Launched, 3 to Initialized, 3 to Ready, less the minute it launched).
     hpa = _scores(run)
     assert (hpa.recovery_p50_min, hpa.recovery_p90_min) == (6, 6)
+
+
+_G4DN_XLARGE = 0.526
+
+
+def test_gpu_summary_gives_each_policy_against_replicas_as_recorded(tmp_path):
+    bundle = _spike_above_capacity_bundle(tmp_path / "bundle")
+    (run,) = _simulated(tmp_path, bundle, "--per-replica-throughput", "10")
+    # node-a throughout; as recorded, fallback nodes billed 35 to 69 and 95 to
+    # 119; under hpa_inference, 32 to 74 and 82 to 119, each kept 9 minutes
+    # empty, as the cluster kept node-f1 after its pod's deleted row at 61.
+    recorded = (120 * _G5_XLARGE + 60 * _G4DN_XLARGE) / 120 * 8760
+    hpa = (120 * _G5_XLARGE + 81 * _G4DN_XLARGE) / 120 * 8760
+    assert (round(recorded), round(hpa), f"{hpa / recorded - 1:+.1%}") == (11116, 11923, "+7.3%")
+    md = (run / "compare.md").read_text()
+    # Unmet: 10 a second in minutes 30 to 39 and 80 to 99 as recorded, 30 to
+    # 36 and 80 to 86 under hpa_inference, of 1800 (1200 in the peak minutes).
+    # Pending: 30 to 36 and 80 to 96 as recorded; 31 to 33 and 81 to 83 under
+    # hpa_inference, whose second replica serves on the fallback pool for 29
+    # minutes each time.
+    assert (
+        "| policy | workloads | unmet demand | unmet demand at peak | avg replicas | cost per year "
+        "| idle GPU-hours | cost vs replicas_as_recorded | short of capacity min | fallback min "
+        "| recovery p50 min | recovery p90 min |"
+    ) in md
+    assert (
+        "| replicas_as_recorded | 1 | 16.7% | 25.0% | 1.25 | $11,116 | 0.5 | +0.0% | 24 | 30 | 15 | 19 |"
+        in md
+    )
+    assert "| hpa_inference | 1 | 7.8% | 11.7% | 1.48 | $11,923 | 0.4 | +7.3% | 6 | 58 | 6 | 6 |" in md
+    # Per workload, the throughput assumed, the recorded queue time per
+    # request (500 ms for 36000 of the 108000 requests) and the minutes
+    # flagged under-provisioned beside unmet demand.
+    assert (
+        "| workload | policy | unmet demand | unmet demand at peak | underprovisioned min "
+        "| per-replica throughput | queue ms per request | short of capacity min | fallback min "
+        "| idle GPU-hours | cost per year | cost vs replicas_as_recorded | recovery p50 min | recovery p90 min |"
+    ) in md
+    assert (
+        "| dev/ml/deployment/triton | replicas_as_recorded | 16.7% | 25.0% | 30 | 10.0 | 166.7 | 24 | 30 "
+        "| 0.5 | $11,116 | +0.0% | 15 | 19 |"
+    ) in md
+    assert (
+        "| dev/ml/deployment/triton | hpa_inference | 7.8% | 11.7% |  | 10.0 | 166.7 | 6 | 58 "
+        "| 0.4 | $11,923 | +7.3% | 6 | 6 |"
+    ) in md
+    assert "inference_count is served demand" in md
+
+    other = tmp_path / "other"
+    _cli(
+        "compare",
+        "--data",
+        json.loads((run / "compare.json").read_text())["source"],
+        "--out",
+        str(other),
+        "--workers",
+        "1",
+        "--policies",
+        "replicas_as_recorded",
+    )
+    report = tmp_path / "report.md"
+    _cli("report", str(run), str(other), "--out", str(report))
+    md = report.read_text()
+    assert (
+        md.count("| hpa_inference | 1 | 7.8% | 11.7% | 1.48 | $11,923 | 0.4 | +7.3% | 6 | 58 | 6 | 6 |") == 1
+    )
+    assert md.count("### Per workload") == 2
