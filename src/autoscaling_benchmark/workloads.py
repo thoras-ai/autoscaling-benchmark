@@ -4,8 +4,9 @@ limits and replica count they were running with.
 
 A source is a directory written by one of the `extract-*` commands, or a
 dataset usage file (usage/<trace>.parquet, beside workloads/<trace>.parquet).
-`names(source)` lists workloads, `load(source, name)` returns one, or None
-when it has no CPU or memory request to compare against.
+`workload_type(source)` names the type of its workloads, `names(source)`
+lists them, `load(source, name)` returns one, or None when it has no CPU or
+memory request to compare against.
 """
 
 from __future__ import annotations
@@ -85,6 +86,21 @@ def _dataset(source: str) -> tuple[pd.DataFrame, pd.DataFrame]:
 def describe(source: str) -> str:
     _check(source)
     return Path(source).stem if _is_dataset(source) else alibaba.trace_name(source)
+
+
+def workload_type(source: str) -> str:
+    """The type of the source's workloads, from its workloads table; a source
+    written without one, and every extract-* directory, is "cpu"."""
+    _check(source)
+    table = _dataset(source)[0] if _is_dataset(source) else None
+    if table is None or "workload_type" not in table:
+        return "cpu"
+    found = sorted(set(table["workload_type"].fillna("cpu")))
+    if len(found) > 1:
+        raise ValueError(
+            f"{source} mixes workload types {', '.join(found)}; extract each type to its own source"
+        )
+    return found[0] if found else "cpu"
 
 
 def names(source: str) -> list[str]:

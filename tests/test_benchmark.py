@@ -975,3 +975,152 @@ def test_savings_preview_export_through_compare_baselines_only(tmp_path, capsys)
     assert "# Benchmark: sp, AWS" in md and "# Benchmark: sp, GCP" in md
     assert "1 workloads scored (all days), 0 skipped." in md
     assert "Recorded: OOM kills not recorded; 1 workloads with CPU at 95% or more" in md
+
+
+def _extracted(tmp_path, n=100):
+    """A savings-preview export of one container, extracted at the command line."""
+    c = _container([0.2] * n, [1e8] * n, [0.5] * n, [2e8] * n)
+    f = _export(tmp_path / "x.otlp.json", {"app": (c, None)})
+    _cli("extract-savings-preview", "--file", str(f), "--out", str(tmp_path / "data"), "--min-days", "0")
+    return (
+        tmp_path / "data" / "workloads" / "savings-preview.parquet",
+        tmp_path / "data" / "usage" / "savings-preview.parquet",
+    )
+
+
+def test_a_source_records_its_workload_type(tmp_path):
+    table, _ = _extracted(tmp_path)
+    assert pd.read_parquet(table).workload_type.tolist() == ["cpu"]
+
+
+def test_compare_refuses_a_source_mixing_workload_types(tmp_path):
+    table, usage = _extracted(tmp_path)
+    t = pd.read_parquet(table)
+    pd.concat([t, t.assign(workload="c/ns/deployment/api/other", workload_type="toy")]).to_parquet(table)
+    with pytest.raises(SystemExit, match="mixes workload types cpu, toy"):
+        _cli(
+            "compare",
+            "--data",
+            str(usage),
+            "--out",
+            str(tmp_path / "run"),
+            "--baselines-only",
+            "--workers",
+            "1",
+        )
+    with pytest.raises(SystemExit, match="mixes workload types cpu, toy"):
+        _cli(
+            "forecast",
+            "--data",
+            str(usage),
+            "--out",
+            str(tmp_path / "run"),
+            "--forecaster",
+            f"{__name__}:fake_forecaster",
+        )
+    assert not (tmp_path / "run").exists()
+
+
+def test_a_source_without_a_workload_type_reads_as_cpu(tmp_path):
+    table, usage = _extracted(tmp_path)
+    pd.read_parquet(table).drop(columns="workload_type").to_parquet(table)
+    _cli(
+        "compare", "--data", str(usage), "--out", str(tmp_path / "run"), "--baselines-only", "--workers", "1"
+    )
+    assert set(pd.read_csv(tmp_path / "run" / "compare.csv").workload) == {"c/ns/deployment/api/app"}
+
+
+# A workload type of its own, plugged in through the harness's type registry:
+# one `demand` series per workload, scored as its peak and its forecasts' peak.
+_harness = import_module(f"{_pkg}.harness")
+
+
+def _toy_load(source, name):
+    usage = pd.read_parquet(source)
+    usage = usage[usage.workload == name].set_index("timestamp")[["demand"]]
+    return None if usage.empty else _ToyWorkload(name, usage)
+
+
+class _ToyWorkload:
+    def __init__(self, name, usage):
+        self.name, self.usage = name, usage
+
+    def series(self, metric):
+        return self.usage[[metric]].rename(columns={metric: "target"})
+
+
+def _toy_compare(w, out, baselines_only=False, **_):
+    rows = [{"workload": w.name, "policy": "as_recorded", "peak": float(w.usage.demand.max())}]
+    if not baselines_only:
+        fc = import_module(f"{_pkg}.forecasts").cached(out, w.name, "balanced", metrics=("demand",))
+        rows.append(
+            {
+                "workload": w.name,
+                "policy": "forecast",
+                "peak": float(fc["demand"].predictions.prediction.max()),
+            }
+        )
+    return rows
+
+
+TOY = _harness.WorkloadType(
+    name="toy",
+    metrics=("demand",),
+    load=_toy_load,
+    unloadable="no demand recorded",
+    comparisons={"compare": _toy_compare},
+    summaries={"compare": lambda df, skipped, args: f"# Toy: {len(df)} rows, {len(skipped)} skipped\n"},
+)
+
+
+@pytest.fixture
+def toy_source(tmp_path, monkeypatch):
+    monkeypatch.setitem(_harness.TYPES, "toy", f"{__name__}:TOY")
+    n = 60
+    idx = pd.date_range("2026-01-01", periods=n, freq="1min")
+    usage = pd.DataFrame({"workload": "toy/a", "timestamp": idx, "demand": np.arange(n, dtype=float)})
+    for kind, df in (
+        ("workloads", pd.DataFrame({"workload": ["toy/a", "toy/empty"], "workload_type": "toy"})),
+        ("usage", usage),
+    ):
+        (tmp_path / "data" / kind).mkdir(parents=True)
+        df.to_parquet(tmp_path / "data" / kind / "toy.parquet", index=False)
+    return str(tmp_path / "data" / "usage" / "toy.parquet")
+
+
+def test_a_workload_type_brings_its_own_metrics_comparisons_and_summary(tmp_path, toy_source):
+    out = str(tmp_path / "run")
+    spec = f"{__name__}:fake_forecaster"
+    _cli(
+        "forecast",
+        "--data",
+        toy_source,
+        "--out",
+        out,
+        "--forecaster",
+        spec,
+        "--modes",
+        "balanced",
+        "--workers",
+        "1",
+    )
+    stored = pd.read_parquet(tmp_path / "run" / "forecasts" / "toy__a.balanced.parquet")
+    assert set(stored.metric) == {"demand"}
+    assert stored.timestamp.dt.minute.tolist() == [0, 15, 30, 45]
+
+    _cli("compare", "--data", toy_source, "--out", out, "--workers", "1")
+    rows = pd.read_csv(tmp_path / "run" / "compare.csv")
+    assert rows.set_index("policy").peak.to_dict() == {"as_recorded": 59.0, "forecast": 45.0}
+    assert pd.read_csv(tmp_path / "run" / "compare_skipped.csv").values.tolist() == [
+        ["toy/empty", "no demand recorded"]
+    ]
+    assert (tmp_path / "run" / "compare.md").read_text() == "# Toy: 2 rows, 1 skipped\n"
+
+
+def test_scenarios_and_cpu_comparisons_are_refused_for_other_workload_types(tmp_path, toy_source):
+    out = str(tmp_path / "run")
+    with pytest.raises(SystemExit, match="--scenario is for cpu workloads, not toy"):
+        _cli("compare", "--data", toy_source, "--out", out, "--scenario", "spikes", "--workers", "1")
+    with pytest.raises(SystemExit, match="cost-curve is not available for toy workloads"):
+        _cli("cost-curve", "--data", toy_source, "--out", out, "--workers", "1")
+    assert not (tmp_path / "run").exists()

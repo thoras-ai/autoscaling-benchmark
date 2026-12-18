@@ -11,24 +11,20 @@ matched     Thoras and a flat cut, each scaled to a baseline's average cores
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from . import forecasts, scenarios, tuning, workloads
+from . import forecasts, tuning
 from . import policies as P
+from .harness import Skip
 from .scoring import AUTOPILOT, CLOUDS, EC2, Prices, as_row, score
 from .tuning import VERTICAL_BUFFER
 from .workloads import Workload
 
 CURVE_BUFFERS = (0.0, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0)
 MINUTES_PER_DAY = 1440
-
-
-class Skip(Exception):
-    """This workload can't be scored by this comparison."""
 
 
 # ---------------------------------------------------------------------------
@@ -325,32 +321,3 @@ def _scale_to_mean(series: np.ndarray, forecast_from: int, target_mean: float) -
 
 
 COMPARISONS = {"compare": compare, "cost-curve": cost_curve, "matched": matched}
-
-
-def run_one(command: str, source: str, name: str, out: str, opts: dict, scenario: str | None = None) -> dict:
-    """One workload for one CLI command. Lives here, not in __main__, so
-    worker processes started with `spawn` (macOS) can import it."""
-    t0 = time.time()
-    w = workloads.load(source, name)
-    if w is None:
-        return {"workload": name, "skipped": "no CPU or memory request set"}
-    w = scenarios.apply(scenario, w)
-    try:
-        if command == "forecast":
-            for mode in opts["modes"]:
-                forecasts.compute(
-                    w,
-                    Path(out),
-                    mode,
-                    opts["forecaster"],
-                    opts["schedule"],
-                    opts["horizon_min"],
-                    opts["every_min"],
-                    opts.get("version"),
-                )
-            rows = []
-        else:
-            rows = COMPARISONS[command](w, Path(out), **opts)
-    except Skip as e:
-        return {"workload": name, "skipped": str(e)}
-    return {"workload": name, "rows": rows, "elapsed": time.time() - t0}

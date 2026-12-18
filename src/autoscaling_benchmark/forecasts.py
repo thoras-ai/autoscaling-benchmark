@@ -5,9 +5,9 @@ settings they were made from.
 
 Each file has one row per forecast and metric:
 
-    metric      "cpu" or "memory"
+    metric      one of the workload type's metrics: "cpu" or "memory" for CPU
     timestamp   the minute whose reading the forecast was made from
-    prediction  forecast peak usage over the horizon (cores or bytes, per pod)
+    prediction  forecast peak usage over the horizon (for CPU: cores or bytes, per pod)
     buffered    the request Thoras would set from it
     actual      observed peak usage over the horizon
 
@@ -36,7 +36,7 @@ import pandas as pd
 from .workloads import Workload
 
 MODES = ("balanced", "assurance_optimized")
-METRICS = ("cpu", "memory")
+METRICS = ("cpu", "memory")  # the CPU workload type's
 COLUMNS = ("timestamp", "prediction", "buffered", "actual")
 
 
@@ -98,7 +98,7 @@ def check(out: Path, w: Workload, mode: str, **settings) -> None:
         )
 
 
-def cached(out: Path, name: str, mode: str) -> dict | None:
+def cached(out: Path, name: str, mode: str, metrics: tuple[str, ...] = METRICS) -> dict | None:
     """Forecasts per metric (None for a metric with too little data), or None
     when this workload and mode were never forecast."""
     path = cache_path(out, name, mode)
@@ -109,7 +109,7 @@ def cached(out: Path, name: str, mode: str) -> dict | None:
         df["actual"] = float("nan")
     return {
         m: Forecast(g[list(COLUMNS)].reset_index(drop=True)) if len(g) else None
-        for m in METRICS
+        for m in metrics
         for g in [df[df.metric == m]]
     }
 
@@ -187,20 +187,21 @@ def compute(
     horizon_min: int = 15,
     every_min: int = 15,
     version: str | None = None,
+    metrics: tuple[str, ...] = METRICS,
 ) -> dict:
-    """Forecast both metrics, store them, and return them. Reuses stored ones,
+    """Forecast each of `metrics`, store them, and return them. Reuses stored ones,
     and refuses ones recorded with another forecaster version (a forecast
     stored without one counts as version None). `version` defaults to the
     forecaster module's `VERSION`."""
     settings = {"schedule": schedule, "horizon_min": horizon_min, "every_min": every_min}
     settings["forecaster_version"] = forecaster_version(forecaster, version)
-    hit = cached(out, w.name, mode)
+    hit = cached(out, w.name, mode, metrics)
     if hit is not None:
         check(out, w, mode, **settings)
         return hit
     fn = load_forecaster(forecaster)
     result = {}
-    for m in METRICS:
+    for m in metrics:
         pred = fn(w.series(m), m, mode, schedule=schedule, horizon_min=horizon_min, every_min=every_min)
         result[m] = None if pred is None else Forecast(pred.reset_index(drop=True))
     write(out, w, mode, result, **settings)
@@ -225,5 +226,5 @@ def settings(out: Path, name: str, mode: str) -> dict:
     return json.loads(meta.read_text()) if meta.exists() else {}
 
 
-def complete(fc: dict | None) -> bool:
-    return fc is not None and all(fc.get(m) is not None for m in METRICS)
+def complete(fc: dict | None, metrics: tuple[str, ...] = METRICS) -> bool:
+    return fc is not None and all(fc.get(m) is not None for m in metrics)

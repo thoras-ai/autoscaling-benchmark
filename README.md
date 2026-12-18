@@ -70,7 +70,9 @@ dataset card states the schedule the published ones were made with.
 | Module | Role |
 |---|---|
 | `__main__.py` | Command line |
-| `workloads.py` | `Workload` and loading an extract |
+| `harness.py` | Workload types and the per-workload runner they share |
+| `cpu.py` | The CPU and memory workload type: its extract commands and summaries |
+| `workloads.py` | `Workload`, loading an extract, and the workload type a source records |
 | `alibaba.py` | Extracting the Alibaba 2018, Alibaba 2022 and Google 2019 data into one format |
 | `scenarios.py` | Load scenarios applied to every policy |
 | `forecasts.py` | Stored Thoras forecasts |

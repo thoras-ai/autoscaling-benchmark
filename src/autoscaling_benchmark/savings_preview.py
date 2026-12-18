@@ -6,7 +6,7 @@ Savings Preview exports (github.com/thoras-ai/savings-preview) as a source.
 full-resolution file, `savings-preview.otlp.json`, into the dataset layout
 `--data` reads:
 
-    OUT/workloads/<name>.parquet   one row per workload
+    OUT/workloads/<name>.parquet   one row per workload, of workload_type "cpu"
     OUT/usage/<name>.parquet       per-pod usage per minute
 
 A workload here is one container of a deployment or statefulset, named
@@ -239,7 +239,8 @@ def extract(path: Path, out: Path, name: str, min_days: float = 1.0) -> tuple[in
     rows, skipped = read(path, min_days=min_days)
     if not rows:
         return 0, skipped
-    table = pd.DataFrame([{k: v for k, v in r.items() if k != "usage"} for r in rows]).assign(trace=name)
+    table = pd.DataFrame([{k: v for k, v in r.items() if k != "usage"} for r in rows])
+    table = table.assign(trace=name, workload_type="cpu")
     usage = pd.concat(
         [r["usage"].reset_index().assign(trace=name, workload=r["workload"]) for r in rows], ignore_index=True
     )[["trace", "workload", "timestamp", "cpu", "memory", *(f"recorded_{k}" for k in RECORDED)]]

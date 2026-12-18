@@ -24,8 +24,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import alibaba, comparisons, forecasts, savings_preview, scenarios, tuning, workloads
-from .scoring import head_to_head, summarize, table, to_markdown
+from . import forecasts, harness, scenarios, workloads
+from .cpu import cmd_extract_savings_preview  # noqa: F401
 
 
 def _results(names: list[str], workers: int, command: str, source: str, out: str, opts: dict, scenario):
@@ -37,12 +37,12 @@ def _results(names: list[str], workers: int, command: str, source: str, out: str
     if workers == 1:
         for n in names:
             try:
-                yield n, comparisons.run_one(command, source, n, out, opts, scenario)
+                yield n, harness.run_one(command, source, n, out, opts, scenario)
             except Exception as e:
                 yield n, failed(n, e)
         return
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(comparisons.run_one, command, source, n, out, opts, scenario): n for n in names}
+        futs = {pool.submit(harness.run_one, command, source, n, out, opts, scenario): n for n in names}
         for f in as_completed(futs):
             try:
                 yield futs[f], f.result()
@@ -86,13 +86,18 @@ def _run(command: str, args: argparse.Namespace, opts: dict) -> tuple[pd.DataFra
     return df, skipped
 
 
-def _kills(recorded: pd.Series) -> str:
-    """Recorded OOM kills across workloads, saying how many had no kill counts."""
-    missing = int(recorded.isna().sum())
-    if missing == len(recorded):
-        return "OOM kills not recorded"
-    text = f"{recorded.sum():g} OOM kills"
-    return text + (f" ({missing} workloads without kill counts)" if missing else "")
+def _type(args: argparse.Namespace, command: str) -> harness.WorkloadType:
+    """The source's workload type, refusing what it can't run."""
+    try:
+        kind = harness.of(args.data)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    if args.scenario and not kind.scenarios:
+        able = ", ".join(n for n in harness.TYPES if harness.get(n).scenarios)
+        raise SystemExit(f"--scenario is for {able} workloads, not {kind.name}")
+    if command != "forecast" and command not in kind.comparisons:
+        raise SystemExit(f"{command} is not available for {kind.name} workloads")
+    return kind
 
 
 def _write_summary(out: Path, command: str, text: str) -> None:
@@ -100,43 +105,17 @@ def _write_summary(out: Path, command: str, text: str) -> None:
     print(text)
 
 
+def _compare(command: str, args: argparse.Namespace, opts: dict) -> None:
+    kind = _type(args, command)
+    df, skipped = _run(command, args, opts)
+    if df.empty:
+        return
+    _write_summary(args.out, command, kind.summaries[command](df, skipped, args))
+
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
-
-
-def cmd_extract_alibaba(args):
-    alibaba.extract(
-        args.trace_dir.expanduser(),
-        args.out,
-        args.apps,
-        args.min_replicas,
-        args.seed,
-        args.max_rows,
-        args.slot_min,
-    )
-
-
-def _days(text: str) -> float:
-    v = float(text)
-    if not v >= 0:  # also refuses NaN
-        raise argparse.ArgumentTypeError(f"not a number of days: {text}")
-    return v
-
-
-def cmd_extract_savings_preview(args):
-    n, skipped = savings_preview.extract(args.file.expanduser(), args.out, args.name, min_days=args.min_days)
-    for name, reason in skipped:
-        print(f"{name}: skipped ({reason})")
-    if not n:
-        raise SystemExit(f"{args.file}: no container could be read")
-    print(f"{n} workloads; score with --data {args.out / 'usage' / (args.name + '.parquet')}")
-
-
-def cmd_extract_alibaba_2022(args):
-    alibaba.extract_2022(
-        args.trace_dir.expanduser(), args.out, args.apps, args.min_replicas, args.seed, args.workers
-    )
 
 
 def cmd_forecast(args):
@@ -149,6 +128,7 @@ def cmd_forecast(args):
         )
     opts = {"modes": args.modes.split(","), "forecaster": args.forecaster, "schedule": args.schedule}
     opts |= {"horizon_min": args.horizon_min, "every_min": args.every_min, "version": version}
+    _type(args, "forecast")
     _run("forecast", args, opts)
 
 
@@ -157,122 +137,20 @@ def cmd_compare(args):
     if len(versions) > 1:
         found = ", ".join(sorted(map(str, versions)))
         raise SystemExit(f"{args.out} holds forecasts from different forecaster versions ({found})")
-    df, skipped = _run(
-        "compare",
-        args,
-        {
-            "tune_days": args.tune_days,
-            "baselines_only": args.baselines_only,
-            "tuning_rule": args.tuning,
-            "observe_days": args.observe_days,
-        },
-    )
-    if df.empty:
-        return
-    text = ""
-    managed = {"aws": "eks_resource_optimization", "gcp": "gke_autopilot"}
-    for cloud, grp in df.groupby("cloud", sort=False):
-        summary = summarize(grp, ["policy"], baseline={"policy": "requests_as_set"})
-        title = f"Benchmark: {workloads.describe(args.data)}, {cloud.upper()}" + (
-            f", scenario {args.scenario}" if args.scenario else ""
-        )
-        text += to_markdown(summary, title)
-        for p in ("thoras", "thoras_tuned", *(f"thoras_{n}" for n in tuning.PROFILES)):
-            if p in set(grp.policy):
-                others = (managed[cloud], "native_vpa", "requests_as_recorded")
-                for other in (o for o in others if o in set(grp.policy)):
-                    text += "\n" + table(head_to_head(grp, p, other)) + "\n"
-    window = f"days {args.tune_days:g} on" if args.tune_days else "all days"
-    text += f"\n{df.workload.nunique()} workloads scored ({window}), {len(skipped)} skipped.\n"
-    if "cpu_capped_pct" in df:
-        per = df.drop_duplicates("workload")
-        capped = (per.cpu_capped_pct > 0.01).sum()
-        text += (
-            f"Recorded: {_kills(per.recorded_oom_kills)}; {capped} workloads with CPU at 95% or "
-            "more of the recorded limit in over 1% of minutes, where demand may have exceeded the usage "
-            "every policy is scored against.\n"
-        )
-    _write_summary(args.out, "compare", text)
-
-
-def cmd_cost_curve(args):
-    df, skipped = _run("cost-curve", args, {})
-    if df.empty:
-        return
-    df["label"] = df.apply(
-        lambda r: (
-            r.policy
-            if r.policy != "thoras"
-            else f"thoras {r['mode']} +{r.buffer:.0%}{' with VPA minimums' if r.floors else ''}"
-        ),
-        axis=1,
-    )
-    summary = summarize(df, ["label"], baseline={"label": "native_vpa"})
-    text = to_markdown(summary, "Thoras at uniform buffers (cost vs native_vpa)", label="label")
-    text += f"\n{df.workload.nunique()} workloads, all days, {len(skipped)} skipped.\n"
-    _write_summary(args.out, "cost-curve", text)
-
-
-def cmd_matched(args):
-    df, skipped = _run("matched", args, {})
-    if df.empty:
-        return
-    text = ""
-    for base, grp in df.groupby("matched_to", sort=False):
-        summary = summarize(grp, ["policy"])
-        text += to_markdown(summary, f"Same average size as {base}") + "\n"
-        others = [p for p in grp.policy.unique() if p != base]
-        text += table(pd.concat([head_to_head(grp, p, base) for p in others])) + "\n\n"
-    text += f"{df.workload.nunique()} workloads, all days, {len(skipped)} skipped.\n"
-    _write_summary(args.out, "matched", text)
+    opts = {
+        "tune_days": args.tune_days,
+        "baselines_only": args.baselines_only,
+        "tuning_rule": args.tuning,
+        "observe_days": args.observe_days,
+    }
+    _compare("compare", args, opts)
 
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="python -m autoscaling_benchmark")
     sub = ap.add_subparsers(dest="command", required=True)
-
-    e = sub.add_parser(
-        "extract-alibaba", help="Select services from the Alibaba trace and extract their usage"
-    )
-    e.add_argument("--trace-dir", required=True, type=Path)
-    e.add_argument("--out", required=True, type=Path)
-    e.add_argument("--apps", type=int, default=40)
-    e.add_argument("--min-replicas", type=int, default=4)
-    e.add_argument("--seed", type=int, default=0)
-    e.add_argument(
-        "--max-rows", type=int, default=None, help="Stop after this many rows (works on a partial download)"
-    )
-    e.add_argument("--slot-min", type=int, default=1)
-    e.set_defaults(fn=cmd_extract_alibaba)
-
-    e2 = sub.add_parser(
-        "extract-alibaba-2022", help="Select services from Alibaba's 2022 microservices trace"
-    )
-    e2.add_argument(
-        "--trace-dir", required=True, type=Path, help="Directory of MSMetricsUpdate_<i>.tar.gz files"
-    )
-    e2.add_argument("--out", required=True, type=Path)
-    e2.add_argument("--apps", type=int, default=40)
-    e2.add_argument("--min-replicas", type=int, default=4)
-    e2.add_argument("--seed", type=int, default=0)
-    e2.add_argument("--workers", type=int, default=6)
-    e2.set_defaults(fn=cmd_extract_alibaba_2022)
-
-    g = sub.add_parser("extract-google-2019", help="Convert the BigQuery pull from Google's 2019 trace")
-    g.add_argument(
-        "--trace-dir", required=True, type=Path, help="Directory with usage.csv, requests.csv, picked.txt"
-    )
-    g.add_argument("--out", required=True, type=Path)
-    g.set_defaults(fn=lambda a: alibaba.extract_google_2019(a.trace_dir.expanduser(), a.out))
-
-    sp = sub.add_parser(
-        "extract-savings-preview", help="Convert a savings-preview export (savings-preview.otlp.json)"
-    )
-    sp.add_argument("--file", required=True, type=Path, help="The full-resolution file, not the compact one")
-    sp.add_argument("--out", required=True, type=Path)
-    sp.add_argument("--name", default="savings-preview", help="Name of the dataset files")
-    sp.add_argument("--min-days", type=_days, default=1.0, help="Skip containers with less usage than this")
-    sp.set_defaults(fn=cmd_extract_savings_preview)
+    for name in harness.TYPES:
+        harness.get(name).add_commands(sub)
 
     def common(p):
         p.add_argument("--data", required=True, help="Directory written by an extract-* command")
@@ -326,10 +204,10 @@ def main(argv: list[str] | None = None) -> None:
     c.set_defaults(fn=cmd_compare)
 
     common(sub.add_parser("cost-curve", help="Thoras at uniform buffers vs the baselines")).set_defaults(
-        fn=cmd_cost_curve
+        fn=lambda a: _compare("cost-curve", a, {})
     )
     common(sub.add_parser("matched", help="Thoras and a flat cut at each baseline's size")).set_defaults(
-        fn=cmd_matched
+        fn=lambda a: _compare("matched", a, {})
     )
 
     args = ap.parse_args(argv)
