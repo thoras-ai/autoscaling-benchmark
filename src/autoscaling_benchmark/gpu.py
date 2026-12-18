@@ -10,6 +10,7 @@ layout `--data` reads:
     OUT/workloads/<name>.parquet   one row per workload, of workload_type "gpu"
     OUT/usage/<name>.parquet       demand and what the cluster ran, per minute
     OUT/fleet/<name>.json          the GPU fleet facts the cluster recorded
+    OUT/nodes/<name>.parquet       each workload's GPU nodes, per minute billed or serving
     OUT/skipped/<name>.csv         the workloads left out, and why
 
 It refuses, writing nothing, an export it can't trust: one without
@@ -94,6 +95,13 @@ while a launch was refused for capacity (`insufficient_capacity_min`),
 minutes with a replica on fallback (`fallback_min`), `node_launches`,
 `avg_gpu_nodes` billed and the `recorded_failures`; the node scores are 0
 on a source that recorded no GPU NodeClaims.
+
+Where the workload's nodes were billed, it is also costed at GPU node prices
+(`fleet_scores`): `cost_per_year`, `idle_gpu_hours`, the `cloud` the nodes
+ran on and `spot_or_reserved_nodes`, all priced on-demand. Prices are the
+bundled gpu_prices.json (EC2 on-demand, us-east-1, as the Thoras product
+prices nodes), with any `--gpu-prices` file's instance types in their place;
+a workload on an unpriced instance type is skipped.
 """
 
 from __future__ import annotations
@@ -109,7 +117,8 @@ import numpy as np
 import pandas as pd
 
 from . import workloads
-from .harness import WorkloadType
+from .harness import Skip, WorkloadType
+from .scoring import HOURS_PER_YEAR
 from .scoring import table as md_table
 
 # per-minute column -> Triton counter: the inference rate a second, and what
@@ -389,16 +398,55 @@ def _billed(claims: pd.DataFrame, grid: pd.DatetimeIndex) -> pd.DataFrame:
     launches = np.zeros(len(grid), int)
     columns = {"recorded_node_launches": launches}
     for c in claims.itertuples():
-        since = c.Launched if c.Launched is not None else (grid[0] if c.created is None else None)
-        if since is None:
+        billed = _billed_minutes(c, grid)
+        if billed is None:
             continue
         if c.Launched is not None and grid[0] <= c.Launched < grid[-1] + pd.Timedelta(1, "min"):
             launches[grid.searchsorted(c.Launched, side="right") - 1] += 1
         key = f"recorded_gpu_nodes/{c.nodepool}/{c.instance_type}"
-        counts = columns.setdefault(key, np.zeros(len(grid), int))
-        until = grid.searchsorted(c.deleted) if c.deleted is not None else len(grid)
-        counts[grid.searchsorted(since) : until] += 1
+        columns.setdefault(key, np.zeros(len(grid), int))[billed] += 1
     return pd.DataFrame(columns, index=grid)
+
+
+def _billed_minutes(claim, grid: pd.DatetimeIndex) -> slice | None:
+    """The minutes of `grid` a NodeClaim is billed, from Launched until it is
+    deleted. One without a created row was launched before the export."""
+    since = claim.Launched if claim.Launched is not None else (grid[0] if claim.created is None else None)
+    if since is None:
+        return None
+    until = grid.searchsorted(claim.deleted) if claim.deleted is not None else len(grid)
+    return slice(grid.searchsorted(since), until)
+
+
+NODE_COLUMNS = ["timestamp", "node", "nodepool", "instance_type", "capacity_type", "billed", "serving"]
+
+
+def _nodes(claims: pd.DataFrame, pods: pd.DataFrame, grid: pd.DatetimeIndex) -> pd.DataFrame:
+    """A row per GPU node and minute of `grid` it was billed or serving: billed
+    from Launched until its NodeClaim is deleted, serving while one of `pods`
+    on it (by its `node` column) is Ready."""
+    parts = []
+    for c in claims.itertuples():
+        billed = np.zeros(len(grid), bool)
+        if (minutes := _billed_minutes(c, grid)) is not None:
+            billed[minutes] = True
+        on_node = pods[pods.node == c.node_name]
+        serving = _replicas(on_node, grid).recorded_ready_replicas.to_numpy() > 0
+        keep = billed | serving
+        parts.append(
+            pd.DataFrame(
+                {
+                    "timestamp": grid[keep],
+                    "node": c.name,
+                    "nodepool": c.nodepool,
+                    "instance_type": c.instance_type,
+                    "capacity_type": c.capacity_type,
+                    "billed": billed[keep],
+                    "serving": serving[keep],
+                }
+            )
+        )
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=NODE_COLUMNS)
 
 
 def _fleet(claims, pools, nodes, pods, workload_of) -> dict:
@@ -467,7 +515,8 @@ def extract(
     bundle: Path, out: Path, cluster: str, name: str, min_days: float = MIN_DAYS, queue_ms: float = QUEUE_MS
 ) -> tuple[int, list[tuple[str, str]]]:
     """Write OUT/workloads/<name>.parquet, OUT/usage/<name>.parquet, the
-    recorded fleet facts, OUT/fleet/<name>.json, and OUT/skipped/<name>.csv,
+    recorded fleet facts, OUT/fleet/<name>.json, the GPU nodes per minute,
+    OUT/nodes/<name>.parquet, and OUT/skipped/<name>.csv,
     the (workload, reason) pairs also returned. Writes nothing when no
     workload could be read."""
     bundle = _Bundle(bundle)
@@ -520,7 +569,7 @@ def extract(
     pool_of = {c.node_name: c.nodepool for c in claims.itertuples() if c.node_name}
     is_ice = events.reason.eq("InsufficientCapacityError") if not events.empty else None
 
-    table, usage = [], []
+    table, usage, fleet_minutes = [], [], []
     for w, s in samples.dropna(subset=["workload"]).groupby("workload"):
         if not gpus.get(w, 0) > 0:
             skipped.append((w, "no GPU request"))
@@ -547,6 +596,8 @@ def extract(
         u = _replicas(mine, grid, on_fallback).assign(demand=counts.demand, underprovisioned=underprovisioned)
         nodes = {node_of[uid] for uid in mine.object_uid.unique()} - {""}
         u = u.join(_billed(claims[claims.node_name.isin(nodes)], grid))
+        mine = mine.assign(node=mine.object_uid.map(node_of))
+        fleet_minutes.append(_nodes(claims[claims.node_name.isin(nodes)], mine, grid).assign(workload=w))
         if is_ice is not None:
             ice = events[is_ice & (events.involved_kind == "NodeClaim")]
             for (pool, itype), e in ice.groupby(
@@ -599,6 +650,9 @@ def extract(
         df.to_parquet(out / kind / f"{name}.parquet", index=False)
     (out / "fleet").mkdir(parents=True, exist_ok=True)
     (out / "fleet" / f"{name}.json").write_text(json.dumps(fleet, indent=2) + "\n")
+    (out / "nodes").mkdir(exist_ok=True)
+    nodes = pd.concat(fleet_minutes, ignore_index=True)[["workload", *NODE_COLUMNS]]
+    nodes.to_parquet(out / "nodes" / f"{name}.parquet", index=False)
     (out / "skipped").mkdir(exist_ok=True)
     pd.DataFrame(skipped, columns=["workload", "reason"]).to_csv(out / "skipped" / f"{name}.csv", index=False)
     return len(table), skipped
@@ -611,6 +665,7 @@ class Workload:
     resolution_min: int
     recorded: pd.DataFrame  # ready_replicas and pending_replicas, per minute
     fleet: dict | None = None  # the source's recorded fleet facts
+    nodes: pd.DataFrame | None = None  # GPU nodes per minute, NODE_COLUMNS
 
     def series(self, metric: str) -> pd.DataFrame:
         """One metric as the forecaster expects it: a `target` column."""
@@ -626,10 +681,71 @@ def load(source: str, name: str) -> Workload | None:
     p = Path(source)
     fleet = p.parent.parent / "fleet" / f"{p.stem}.json"
     fleet = json.loads(fleet.read_text()) if fleet.exists() else None
-    return Workload(name, u[["demand"]], int(table.loc[name, "resolution_min"]), recorded, fleet)
+    nodes = p.parent.parent / "nodes" / p.name
+    nodes = pd.read_parquet(nodes, filters=[("workload", "==", name)]) if nodes.exists() else None
+    return Workload(name, u[["demand"]], int(table.loc[name, "resolution_min"]), recorded, fleet, nodes)
 
 
-def compare(w: Workload, out: Path, **_) -> list[dict]:
+PRICES = Path(__file__).with_name("gpu_prices.json")
+SPOT_OR_RESERVED = {"spot", "reserved"}
+
+
+def prices(override: str | None = None) -> dict[str, dict[str, float]]:
+    """Cloud -> instance type -> on-demand $ an hour: the bundled table, with
+    the types in `override`, a file of the same layout, in place of its own."""
+
+    def types(path) -> dict[str, dict[str, float]]:
+        return {c: t["types"] for c, t in json.loads(Path(path).read_text()).items() if isinstance(t, dict)}
+
+    table = types(PRICES)
+    for cloud, t in (types(override) if override else {}).items():
+        table[cloud] = table.get(cloud, {}) | t
+    return table
+
+
+def fleet_scores(nodes: pd.DataFrame, held_gpus: pd.Series, gpu_capacity: dict, prices: dict) -> dict:
+    """Cost and idle GPU-hours of a GPU fleet over the minutes of `held_gpus`,
+    the GPUs its serving replicas hold in each, whether the fleet was recorded
+    or simulated. `nodes` has a row per node and minute it was billed or
+    serving (NODE_COLUMNS).
+
+    `cost_per_year` is billed node-hours at the instance type's on-demand
+    price, scaled to a year, on the one cloud whose prices list the fleet's
+    instance types; spot and reserved nodes are priced on-demand too and
+    counted in `spot_or_reserved_nodes`. `idle_gpu_hours` are GPU-hours on
+    billed nodes not held by a serving replica, at `gpu_capacity` GPUs a node
+    (time-sliced slots); empty when a type's capacity or the GPUs held are
+    unknown. A fleet with an unpriced instance type raises Skip; one with no
+    billed nodes has no scores."""
+    nodes = nodes[nodes.timestamp.isin(held_gpus.index)]
+    billed = nodes[nodes.billed]
+    if billed.empty:
+        return {}
+    cloud_of = {t: cloud for cloud, types in prices.items() for t in types}
+    types = sorted(set(billed.instance_type))
+    if unpriced := [t for t in types if t not in cloud_of]:
+        raise Skip(f"no GPU price for instance type {', '.join(unpriced)}")
+    if len(clouds := sorted({cloud_of[t] for t in types})) > 1:
+        raise Skip(f"GPU nodes on more than one cloud ({', '.join(clouds)})")
+    hourly = billed.instance_type.map(lambda t: prices[cloud_of[t]][t])
+    idle = np.nan
+    if all(t in gpu_capacity for t in set(nodes.instance_type)) and held_gpus.notna().all():
+
+        def gpus(rows):
+            per_node = rows.instance_type.map(gpu_capacity)
+            return per_node.groupby(rows.timestamp).sum().reindex(held_gpus.index, fill_value=0)
+
+        held = np.minimum(held_gpus, gpus(nodes[nodes.serving]))
+        idle = float((gpus(billed) - held).clip(lower=0).sum() / 60)
+    return {
+        "cloud": clouds[0],
+        "cost_per_year": float(hourly.sum() / len(held_gpus) * HOURS_PER_YEAR),
+        "idle_gpu_hours": idle,
+        "spot_or_reserved_nodes": billed[billed.capacity_type.isin(SPOT_OR_RESERVED)].node.nunique(),
+    }
+
+
+def compare(w: Workload, out: Path, gpu_prices: str | None = None, **_) -> list[dict]:
     sampled = w.usage.demand.notna()
     r = w.recorded[sampled]
     demand = w.usage.demand[sampled].to_numpy(dtype=float)
@@ -647,6 +763,11 @@ def compare(w: Workload, out: Path, **_) -> list[dict]:
         "unmet_demand_at_peak_pct": unmet[peak].sum() / demand[peak].sum(),
         "avg_replicas": ready.mean(),
     }
+    if w.nodes is not None:
+        request = (w.fleet or {}).get("gpu_request", {}).get(w.name, np.nan)
+        held = r.ready_replicas * request
+        capacity = (w.fleet or {}).get("gpu_capacity", {})
+        row |= fleet_scores(w.nodes, held, capacity, prices(gpu_prices))
     pending = r.pending_replicas.to_numpy() > 0
     refused = r.filter(like="insufficient_capacity/").sum(axis=1).to_numpy() > 0
     row |= {
@@ -669,9 +790,16 @@ def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
             "unmet demand at peak": g.unmet_demand_at_peak_pct.mean().map("{:.1%}".format),
             "avg replicas": g.avg_replicas.mean().map("{:.2f}".format),
         }
-    ).reset_index()
-    text = f"# Benchmark: {workloads.describe(args.data)}, GPU\n\n" + md_table(summary)
-    return text + f"\n{df.workload.nunique()} workloads scored (all days), {len(skipped)} skipped.\n"
+    )
+    if "cost_per_year" in df:
+        summary["cost per year"] = g.cost_per_year.sum().map("${:,.0f}".format)
+        summary["idle GPU-hours"] = g.idle_gpu_hours.sum(min_count=1).map("{:,.1f}".format)
+    text = f"# Benchmark: {workloads.describe(args.data)}, GPU\n\n" + md_table(summary.reset_index())
+    text += f"\n{df.workload.nunique()} workloads scored (all days), {len(skipped)} skipped.\n"
+    if "spot_or_reserved_nodes" in df:
+        nodes = int(df.drop_duplicates("workload").spot_or_reserved_nodes.sum())
+        text += f"{nodes} spot or reserved GPU nodes priced on-demand.\n"
+    return text
 
 
 def cmd_extract_gpu_collector(args):

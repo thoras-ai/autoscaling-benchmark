@@ -2134,3 +2134,126 @@ def test_extract_gpu_collector_skips_under_a_day_of_samples_by_default(tmp_path,
     with pytest.raises(SystemExit, match="no workload could be read"):
         _cli("extract-gpu-collector", "--bundle", str(bundle), "--cluster", "dev", "--out", str(data))
     assert "dev/ml/deployment/triton: skipped (under 1d of samples)" in capsys.readouterr().out
+
+
+# --- GPU node prices ---------------------------------------------------------
+
+# Bundled on-demand prices, us-east-1, $ an hour
+_G5_XLARGE, _G5_2XLARGE = 1.006, 1.212
+
+
+def _idle_node_after_peak_bundle(
+    path, base_type="g5.xlarge", peak_type="g5.2xlarge", capacity_types=("on-demand", "on-demand")
+):
+    """One replica on node-a, a g5.xlarge, for the two hours. For a peak in minutes 30 to 59 a second replica gets node-b,
+    launched at 21 and serving from 30; the replica is deleted at 60 and the
+    node kept until 75. Each node advertises one GPU."""
+    owner = "ReplicaSet/triton-7d9f8c6b5"
+    p1, p2 = "triton-7d9f8c6b5-aaaaa", "triton-7d9f8c6b5-bbbbb"
+    transitions = [
+        *_nodeclaim(
+            "gpu-a", "gpu", base_type, capacity_types[0], node="node-a", created=0, launched=0, initialized=0
+        ),
+        *_nodeclaim(
+            "gpu-b",
+            "gpu",
+            peak_type,
+            capacity_types[1],
+            node="node-b",
+            created=20,
+            launched=21,
+            registered=22,
+            initialized=23,
+            deleting=75,
+        ),
+        *_pod(p1, owner, node="node-a", created=0, scheduled=0, ready=[(0, "True")]),
+        *_pod(p2, owner, node="node-b", created=20, scheduled=23, ready=[(30, "True")], deleting=60),
+    ]
+    nodes = [
+        _inventory("Node", "node-a", base_type, 1, "gpu", node="node-a"),
+        _inventory("Node", "node-b", peak_type, 1, "gpu", node="node-b", started=22),
+    ]
+    triton = [*_triton(p1, [10] * 24, start=0), *_triton(p2, [10] * 6, start=30)]
+    return _gpu_bundle(path, transitions, triton, nodes=nodes, nodepools=[_nodepool("gpu", 10)])
+
+
+def _compare_gpu_run(tmp_path, bundle, *extra):
+    _, usage = _extract_gpu(tmp_path, bundle)
+    out = tmp_path / "run"
+    _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1", *extra)
+    return out
+
+
+def test_replicas_as_recorded_costs_billed_gpu_nodes_and_counts_idle_gpu_hours(tmp_path):
+    out = _compare_gpu_run(tmp_path, _idle_node_after_peak_bundle(tmp_path / "bundle"))
+    row = pd.read_csv(out / "compare.csv").set_index("workload").loc["dev/ml/deployment/triton"]
+    # node-a billed all 120 minutes, node-b from 21 until 75: 54 minutes.
+    assert row.cost_per_year == pytest.approx((120 * _G5_XLARGE + 54 * _G5_2XLARGE) / 120 * 8760)
+    # node-b's GPU is held by no serving replica in minutes 21 to 29 and 60 to 74.
+    assert row.idle_gpu_hours == pytest.approx((9 + 15) / 60)
+
+
+def _price_file(path, prices):
+    """A --gpu-prices file: cloud -> types -> on-demand $ an hour."""
+    path.write_text(json.dumps({cloud: {"types": types} for cloud, types in prices.items()}))
+    return path
+
+
+def test_gpu_prices_override_the_bundled_price_of_an_instance_type(tmp_path):
+    prices = _price_file(tmp_path / "prices.json", {"aws": {"g5.2xlarge": 2.5}})
+    out = _compare_gpu_run(
+        tmp_path, _idle_node_after_peak_bundle(tmp_path / "bundle"), "--gpu-prices", str(prices)
+    )
+    row = pd.read_csv(out / "compare.csv").iloc[0]
+    assert row.cost_per_year == pytest.approx((120 * _G5_XLARGE + 54 * 2.5) / 120 * 8760)
+
+
+def test_a_workload_on_an_unpriced_instance_type_is_skipped_with_the_reason(tmp_path):
+    bundle = _idle_node_after_peak_bundle(tmp_path / "bundle", peak_type="x9gpu.xlarge")
+    out = _compare_gpu_run(tmp_path, bundle)
+    assert pd.read_csv(out / "compare_skipped.csv").values.tolist() == [
+        ["dev/ml/deployment/triton", "no GPU price for instance type x9gpu.xlarge"]
+    ]
+
+
+def test_reserved_and_spot_nodes_are_priced_on_demand_and_counted(tmp_path):
+    bundle = _idle_node_after_peak_bundle(tmp_path / "bundle", capacity_types=("reserved", "spot"))
+    out = _compare_gpu_run(tmp_path, bundle)
+    row = pd.read_csv(out / "compare.csv").iloc[0]
+    assert row.cost_per_year == pytest.approx((120 * _G5_XLARGE + 54 * _G5_2XLARGE) / 120 * 8760)
+    assert row.spot_or_reserved_nodes == 2
+    md = (out / "compare.md").read_text()
+    assert "| replicas_as_recorded | 1 | 0.0% | 0.0% | 1.25 | $13,590 | 0.4 |" in md
+    assert "2 spot or reserved GPU nodes priced on-demand." in md
+
+
+def test_a_gpu_source_is_scored_on_the_cloud_its_nodes_ran_on(tmp_path):
+    out = _compare_gpu_run(tmp_path / "aws", _idle_node_after_peak_bundle(tmp_path / "aws" / "bundle"))
+    assert pd.read_csv(out / "compare.csv").cloud.tolist() == ["aws"]
+
+    prices = _price_file(tmp_path / "prices.json", {"gcp": {"g2-standard-4": 0.7, "g2-standard-8": 0.85}})
+    bundle = _idle_node_after_peak_bundle(
+        tmp_path / "gcp" / "bundle", base_type="g2-standard-4", peak_type="g2-standard-8"
+    )
+    rows = pd.read_csv(
+        _compare_gpu_run(tmp_path / "gcp", bundle, "--gpu-prices", str(prices)) / "compare.csv"
+    )
+    assert rows.cloud.tolist() == ["gcp"]
+    assert rows.cost_per_year.tolist() == pytest.approx([(120 * 0.7 + 54 * 0.85) / 120 * 8760])
+
+
+def test_gpu_cost_and_idle_gpu_hours_leave_out_collection_gaps(tmp_path):
+    bundle = _idle_node_after_peak_bundle(tmp_path / "bundle")
+    _with_runs(bundle, _runs(120, errored={("triton", 70)}))
+    row = pd.read_csv(_compare_gpu_run(tmp_path, bundle) / "compare.csv").iloc[0]
+    # Minutes 65 to 69 are a gap, while node-b is billed and idle.
+    assert row.cost_per_year == pytest.approx((115 * _G5_XLARGE + 49 * _G5_2XLARGE) / 115 * 8760)
+    assert row.idle_gpu_hours == pytest.approx((9 + 10) / 60)
+
+
+def test_gpu_prices_are_refused_on_a_cpu_source(tmp_path):
+    _, cpu = _extracted(tmp_path)
+    prices = _price_file(tmp_path / "prices.json", {"aws": {"g5.xlarge": 1.0}})
+    with pytest.raises(SystemExit, match="--gpu-prices is for gpu workloads, not cpu"):
+        _cli("compare", "--data", str(cpu), "--out", str(tmp_path / "run"), "--gpu-prices", str(prices))
+    assert not (tmp_path / "run").exists()

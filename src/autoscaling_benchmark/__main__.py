@@ -98,6 +98,8 @@ def _type(args: argparse.Namespace, command: str) -> harness.WorkloadType:
     if args.scenario and not kind.scenarios:
         able = ", ".join(n for n in harness.TYPES if harness.get(n).scenarios)
         raise SystemExit(f"--scenario is for {able} workloads, not {kind.name}")
+    if getattr(args, "gpu_prices", None) and kind.name != "gpu":
+        raise SystemExit(f"--gpu-prices is for gpu workloads, not {kind.name}")
     if command != "forecast" and command not in kind.comparisons:
         raise SystemExit(f"{command} is not available for {kind.name} workloads")
     return kind
@@ -146,6 +148,8 @@ def cmd_compare(args):
         "tuning_rule": args.tuning,
         "observe_days": args.observe_days,
     }
+    if args.gpu_prices:
+        opts["gpu_prices"] = str(args.gpu_prices.expanduser().resolve())
     _compare("compare", args, opts)
 
 
@@ -229,6 +233,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Tune on only the last N days before --tune-days (0: all of them)",
     )
     c.add_argument("--baselines-only", action="store_true", help="Skip Thoras (no forecasts needed)")
+    c.add_argument(
+        "--gpu-prices",
+        type=Path,
+        help="JSON of on-demand $ an hour by cloud and instance type, in place of the bundled GPU prices",
+    )
     c.set_defaults(fn=cmd_compare)
 
     common(sub.add_parser("cost-curve", help="Thoras at uniform buffers vs the baselines")).set_defaults(

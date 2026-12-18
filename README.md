@@ -253,6 +253,15 @@ limit itself.
 | GCP: Compute Engine N2 on-demand, us-central1 | $0.031611 | $0.004237 |
 | GKE Autopilot general-purpose pods, us-central1 | $0.0445 | $0.0049225 |
 
+GPU workloads are costed per GPU node: billed node-hours (Launched until the
+NodeClaim is deleted) at the instance type's EC2 on-demand price in us-east-1,
+from `src/autoscaling_benchmark/gpu_prices.json` (g4dn, g5, g6, g6e, p3, p4d
+and p5, as the Thoras product prices nodes). Spot and reserved nodes are
+priced on-demand and counted. `compare --gpu-prices FILE` replaces the prices
+of the instance types it lists, by cloud, in the same layout:
+`{"aws": {"types": {"g5.xlarge": 1.006}}}`. A workload on an unpriced instance
+type is skipped.
+
 ## Equal-cost and equal-size comparisons
 
 - `cost-curve`: Thoras at uniform buffers 0-300%, with and without VPA's
