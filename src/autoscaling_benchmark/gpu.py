@@ -88,10 +88,11 @@ workload; GPU capacity per instance type, from Node rows only, counting
 time-sliced slots (a NodeClaim shows 1 before the device plugin registers);
 each NodePool generation's weight, allowed instance types and when it was in
 effect; each NodeClaim's pool, instance type, capacity type, lead time from
-its creation to each stage, and node scale-down delay (its last GPU pod
-deleted to its deletion, the effect of Karpenter `consolidateAfter`); and pod
-start times, PodScheduled to Ready (created to Ready without PodScheduled),
-so that a wait for a node is not counted in them.
+its creation to each stage, node scale-down delay (its last GPU pod deleted
+to its deletion, the effect of Karpenter `consolidateAfter`), creation and
+deletion; and pod start times, PodScheduled to Ready (created to Ready
+without PodScheduled), so that a wait for a node is not counted in them,
+with when the pod turned Ready.
 
 `compare` scores the `replicas_as_recorded` policy, the replicas the cluster
 ran, over the minutes outside gaps. A replica serves up to the per-replica throughput, by default the 95th
@@ -155,8 +156,8 @@ mode and forecast_blocks. It is scored by default when OUT holds forecasts,
 and refused without them unless `--baselines-only`.
 
 With `--tune-days`, every policy is scored on the days after the cutoff and
-Thoras is tuned per workload and profile on the days before it (`compare`,
-`candidates`); the summary adds the savings estimate, each tuned profile's
+Thoras is tuned per workload and profile on the days before it, from the
+fleet facts known by then (`compare`, `candidates`); the summary adds the savings estimate, each tuned profile's
 cost per year against replicas_as_recorded beside its unmet demand at peak.
 """
 
@@ -610,13 +611,21 @@ def _fleet(claims, pools, nodes, pods, on_node, workload_of) -> dict:
         since = created if since is None else since
         if since is not None and ready is not None and ready >= since:
             starts.append(
-                {"workload": w, "pod": rows.object_name.iloc[0], "seconds": (ready - since).total_seconds()}
+                {
+                    "workload": w,
+                    "pod": rows.object_name.iloc[0],
+                    "seconds": (ready - since).total_seconds(),
+                    "ready": ready.isoformat(),
+                }
             )
         if w and (n := _attribute(rows, "request/nvidia.com/gpu")):
             requests[w] = max(requests.get(w, 0), int(n))
 
     def seconds(a, b):
         return None if a is None or b is None or b < a else (b - a).total_seconds()
+
+    def iso(t):
+        return None if t is None or pd.isna(t) else t.isoformat()
 
     def within(times, born, gone):
         return [
@@ -644,15 +653,14 @@ def _fleet(claims, pools, nodes, pods, on_node, workload_of) -> dict:
                 "node_name": c.node_name,
                 "lead_time_s": {stage: seconds(c.created, at[stage]) for stage in STAGES},
                 "scale_down_delay_s": seconds(max(deleted) if deleted else None, c.deleted),
+                "created": iso(c.created),
+                "deleted": iso(c.deleted),
             }
         )
     capacity = {}
     if not nodes.empty:
         for r in nodes[(nodes.object_kind == "Node") & (nodes.instance_type != "")].itertuples():
             capacity[r.instance_type] = max(capacity.get(r.instance_type, 0), int(r.gpu_capacity))
-
-    def iso(t):
-        return None if t is None or pd.isna(t) else t.isoformat()
 
     return {
         "gpu_request": requests,
@@ -1429,6 +1437,31 @@ def _window(w: Workload, start: int, end: int | None = None) -> Workload:
     return replace(w, usage=w.usage.iloc[start:end], recorded=w.recorded.iloc[start:end], nodes=nodes)
 
 
+def _before(fleet: dict | None, cutoff: pd.Timestamp) -> dict | None:
+    """The fleet facts known before `cutoff`: each NodeClaim's lead times to
+    the stages it reached by then, and its scale-down delay if it was deleted
+    by then, and the start times of pods Ready by then."""
+    if not fleet:
+        return fleet
+
+    def by(t) -> bool:
+        return t is not None and pd.Timestamp(t) < cutoff
+
+    claims = []
+    for c in fleet.get("nodeclaims", []):
+        created = c.get("created")
+        lead = {
+            stage: s
+            if s is not None and created and by(pd.Timestamp(created) + pd.Timedelta(s, "s"))
+            else None
+            for stage, s in c["lead_time_s"].items()
+        }
+        delay = c["scale_down_delay_s"] if by(c.get("deleted")) else None
+        claims.append(c | {"lead_time_s": lead, "scale_down_delay_s": delay})
+    starts = [s for s in fleet.get("pod_start_s", []) if by(s.get("ready"))]
+    return fleet | {"nodeclaims": claims, "pod_start_s": starts}
+
+
 def _lead_time_min(w: Workload) -> int:
     """The recorded time to serving capacity: the median, over NodeClaims, of
     minutes from creation to the first pod on the node turning Ready
@@ -1567,7 +1600,8 @@ def compare(
     observed days before them (the last `observe_days` of them, if given),
     and Thoras is tuned per profile on those observed days (`candidates`,
     `tuning.tune`): each candidate is simulated from the start of the
-    recording to the cutoff and scored on the observed minutes, its miss the
+    recording to the cutoff, from the fleet facts known by then (`_before`;
+    a workload without them is skipped), and scored on the observed minutes, its miss the
     share of demand left unmet, its cost the cost per year. The picks are
     scored as thoras_<profile>, kept as columns, and written as a tuning
     config to OUT/tuning/<workload>.json."""
@@ -1629,6 +1663,9 @@ def compare(
         desired["thoras"] = thoras_replicas(model, hpa_model, w)
         if start:
             head, replayed = _window(w, 0, start), {}
+            head = replace(head, fleet=_before(w.fleet, w.usage.index[start]))
+            if missing := _Fleet(head, seed, node_scale_down_delay_min).missing:
+                raise Skip(f"no {', '.join(missing)} recorded in the first {tune_days:g} days")
 
             def replay(c: Tuning) -> tuple[float, float]:
                 d = thoras_replicas(*c.apply(model, hpa_model), head)
@@ -1638,7 +1675,7 @@ def compare(
                     replayed[d.tobytes()] = row["unmet_demand_pct"], row["cost_per_year"]
                 return replayed[d.tobytes()]
 
-            cands = TYPE.candidates(w, out, hpa=hpa_model, thoras=model, observed=observed)
+            cands = TYPE.candidates(head, out, hpa=hpa_model, thoras=model, observed=observed)
             if not cands:
                 raise Skip("no stored forecasts to tune on")
             configs = {}

@@ -1748,6 +1748,8 @@ def test_extract_gpu_collector_records_node_lead_times_pod_starts_and_scale_down
             "node_name": "node-a",
             "lead_time_s": {"Launched": 60, "Registered": 120, "Initialized": 180, "Serving": 360},
             "scale_down_delay_s": None,
+            "created": _at(0),
+            "deleted": None,
         },
         {
             "name": "gpu-b",
@@ -1757,6 +1759,8 @@ def test_extract_gpu_collector_records_node_lead_times_pod_starts_and_scale_down
             "node_name": "",
             "lead_time_s": never,
             "scale_down_delay_s": None,
+            "created": _at(30),
+            "deleted": _at(31),
         },
         {
             "name": "gpu-c",
@@ -1766,11 +1770,23 @@ def test_extract_gpu_collector_records_node_lead_times_pod_starts_and_scale_down
             "node_name": "node-c",
             "lead_time_s": {"Launched": 60, "Registered": 120, "Initialized": 180, "Serving": 360},
             "scale_down_delay_s": 720,
+            "created": _at(40),
+            "deleted": _at(103),
         },
     ]
     assert fleet["pod_start_s"] == [
-        {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-aaaaa", "seconds": 180},
-        {"workload": "dev/ml/deployment/triton", "pod": "triton-7d9f8c6b5-bbbbb", "seconds": 180},
+        {
+            "workload": "dev/ml/deployment/triton",
+            "pod": "triton-7d9f8c6b5-aaaaa",
+            "seconds": 180,
+            "ready": _at(6),
+        },
+        {
+            "workload": "dev/ml/deployment/triton",
+            "pod": "triton-7d9f8c6b5-bbbbb",
+            "seconds": 180,
+            "ready": _at(46),
+        },
     ]
 
 
@@ -3215,6 +3231,35 @@ def test_gpu_summary_gives_the_savings_of_each_tuned_profile_against_replicas_as
             ("balanced", 360, 0.0),
             ("savings", 315, 30 / 1200),
         )
+    ]
+
+
+def test_gpu_tuning_reads_the_recorded_fleet_only_from_before_the_cutoff(tmp_path):
+    # Three NodeClaims created after the observed hours take 40 minutes to
+    # Initialized, which would make the time to serving capacity 43 minutes
+    # and leave forecasts over 30 minutes the only candidates.
+    bundle = _hourly_spikes_bundle(tmp_path / "bundle")
+    late = [
+        row
+        for k in range(3)
+        for row in _nodeclaim(
+            f"gpu-late-{k}", "gpu-preferred", "g5.xlarge", created=200, launched=201, initialized=240
+        )
+    ]
+    with (bundle / "gpu" / "gpu_object_transitions.jsonl").open("a") as f:
+        f.write("".join(json.dumps(r) + "\n" for r in late))
+    _, usage = _extract_gpu(tmp_path, bundle)
+    out = tmp_path / "run"
+    common = ["--data", str(usage), "--out", str(out), "--workers", "1"]
+    spec = f"{__name__}:peak_forecaster"
+    _cli("forecast", *common, "--forecaster", spec, "--horizon-min", "15,30", "--version", "peak-1")
+    _cli("compare", *common, "--tune-days", "0.125", "--node-scale-down-delay-min", "10")
+    rows = pd.read_csv(out / "compare.csv").set_index("policy")
+    picks = rows.loc[["thoras_reliability", "thoras_balanced", "thoras_savings"], _PICKS]
+    assert picks.values.tolist() == [
+        ["balanced", "15m", "15m", "0%", 2, 10.0],
+        ["balanced", "15m", "15m", "0%", 2, 10.0],
+        ["balanced", "15m", "15m", "0%", 1, 10.0],
     ]
 
 
