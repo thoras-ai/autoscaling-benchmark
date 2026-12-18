@@ -2406,20 +2406,21 @@ def _nodes(run, column="billed", instance_type="g5.xlarge"):
 
 def test_hpa_inference_launches_a_node_and_removes_it_after_the_recorded_scale_down_delay(tmp_path):
     (run,) = _simulated(tmp_path, _fleet_bundle(tmp_path / "bundle"))
-    # Demand doubles at 40; a minute later the HPA asks for a second replica,
-    # whose node is billed from 42 (Launched), takes it at 44 (Initialized)
-    # and serves from 47. Demand halves at 60; the HPA holds 2 until 66, then
-    # the node is empty and goes 10 minutes later, the recorded delay.
-    assert _nodes(run) == [1] * 42 + [2] * 34 + [1] * 44
-    assert _nodes(run, "serving") == [1] * 47 + [2] * 19 + [1] * 54
+    # Demand doubles at 40, sampled at 45; a minute later the HPA asks for a
+    # second replica, whose node is billed from 47 (Launched), takes it at 49
+    # (Initialized) and serves from 52. Demand halves at 60, sampled at 65;
+    # the HPA holds 2 until 71, then the node is empty and goes 10 minutes
+    # later, the recorded delay.
+    assert _nodes(run) == [1] * 47 + [2] * 34 + [1] * 39
+    assert _nodes(run, "serving") == [1] * 52 + [2] * 19 + [1] * 49
     assert _scores(run).to_dict() == pytest.approx(
         {
             "policy": "hpa_inference",
             "days": 120 / 1440,
             "per_replica_throughput": 10.0,
             "queue_ms_per_request": 0.0,
-            "unmet_demand_pct": 70 / 1400,
-            "unmet_demand_at_peak_pct": 70 / 400,
+            "unmet_demand_pct": 120 / 1400,
+            "unmet_demand_at_peak_pct": 120 / 400,
             "underprovisioned_min": pytest.approx(float("nan"), nan_ok=True),
             "recovery_p50_min": pytest.approx(float("nan"), nan_ok=True),
             "recovery_p90_min": pytest.approx(float("nan"), nan_ok=True),
@@ -2441,7 +2442,18 @@ def test_hpa_inference_launches_a_node_and_removes_it_after_the_recorded_scale_d
     (shorter,) = _simulated(
         tmp_path, _fleet_bundle(tmp_path / "again"), "--node-scale-down-delay-min", "3", runs=("short",)
     )
-    assert _nodes(shorter) == [1] * 42 + [2] * 27 + [1] * 51
+    assert _nodes(shorter) == [1] * 47 + [2] * 27 + [1] * 46
+
+
+def test_hpa_inference_sees_a_sample_only_once_it_is_taken(tmp_path):
+    # The counter goes 0 -> 300 at minute 5: 1 inference a second over
+    # minutes 0 to 4, two replicas' worth at 0.5 a replica. The HPA reads it
+    # at 6, a minute after the sample, and its node is billed from 7.
+    bundle = _fleet_bundle(tmp_path / "bundle")
+    triton = _counting(_triton("triton-7d9f8c6b5-aaaaa", [1] * 24, start=0), "inference_count", [300] * 24)
+    (bundle / "gpu" / "gpu_triton_samples.jsonl").write_text("".join(json.dumps(r) + "\n" for r in triton))
+    (run,) = _simulated(tmp_path, bundle, "--per-replica-throughput", "0.5")
+    assert _nodes(run)[:10] == [1] * 7 + [2] * 3
 
 
 def _refused(name, pool, first, last):
@@ -2456,15 +2468,15 @@ def _refused(name, pool, first, last):
 
 def test_hpa_inference_falls_back_to_the_lower_weight_pool_in_a_recorded_capacity_error_streak(tmp_path):
     preferred, preferred_ice = _refused("gpu-p-refused", "gpu-preferred", 40, 59)
-    fallback, fallback_ice = _refused("gpu-f-refused", "gpu-fallback", 40, 44)
+    fallback, fallback_ice = _refused("gpu-f-refused", "gpu-fallback", 45, 49)
     bundle = _fleet_bundle(tmp_path / "bundle", [*preferred, *fallback], [preferred_ice, fallback_ice])
     (run,) = _simulated(tmp_path, bundle)
-    # Asked for at 41, the second replica finds both pools refusing launches
-    # until the fallback pool takes one at 45. Its node is billed from 46 and
-    # takes the replica at 48, which serves from 51 until the HPA drops it
-    # at 66; the node goes 10 minutes later.
-    assert _nodes(run, instance_type="g4dn.xlarge") == [0] * 46 + [1] * 30 + [0] * 44
-    assert _nodes(run, "serving", instance_type="g4dn.xlarge") == [0] * 51 + [1] * 15 + [0] * 54
+    # Asked for at 46, the second replica finds both pools refusing launches
+    # until the fallback pool takes one at 50. Its node is billed from 51 and
+    # takes the replica at 53, which serves from 56 until the HPA drops it
+    # at 71; the node goes 10 minutes later.
+    assert _nodes(run, instance_type="g4dn.xlarge") == [0] * 51 + [1] * 30 + [0] * 39
+    assert _nodes(run, "serving", instance_type="g4dn.xlarge") == [0] * 56 + [1] * 15 + [0] * 49
     row = _scores(run)
     assert row.short_of_capacity_min == 7
     assert row.insufficient_capacity_min == 5
@@ -2538,8 +2550,8 @@ def test_a_pod_start_runs_from_scheduling_so_a_wait_for_a_node_counts_once(tmp_p
     (run,) = _simulated(tmp_path, _fleet_bundle(tmp_path / "bundle", node_wait=13))
     fleet = json.loads((tmp_path / "data" / "fleet" / "gpu-collector.json").read_text())
     assert [s["seconds"] for s in fleet["pod_start_s"]] == [180, 180]
-    # The simulated replica serves 3 minutes after its node is Initialized at 44.
-    assert _nodes(run, "serving") == [1] * 47 + [2] * 19 + [1] * 54
+    # The simulated replica serves 3 minutes after its node is Initialized at 49.
+    assert _nodes(run, "serving") == [1] * 52 + [2] * 19 + [1] * 49
 
     _extract_gpu(
         tmp_path / "unscheduled", _fleet_bundle(tmp_path / "unscheduled" / "bundle", first_scheduled=False)
@@ -2611,9 +2623,10 @@ def test_recovery_runs_from_the_first_unserved_minute_after_a_capacity_error_to_
     # until the second replica serves at 40; then from 80 until 100.
     recorded = _scores(run, "replicas_as_recorded")
     assert (recorded.recovery_p50_min, recorded.recovery_p90_min) == (15, 19)
-    # hpa_inference asks for a second replica at 31 and at 81, is refused on
-    # the preferred pool both times and serves from the fallback pool 6
-    # minutes later (1 to Launched, 3 to Initialized, 3 to Ready, less the minute it launched).
+    # hpa_inference asks for a second replica at 36 and at 86, a minute after
+    # the samples that show the spikes, is refused on the preferred pool both
+    # times and serves from the fallback pool 6 minutes later (1 to Launched,
+    # 3 to Initialized, 3 to Ready, less the minute it launched).
     hpa = _scores(run)
     assert (hpa.recovery_p50_min, hpa.recovery_p90_min) == (6, 6)
 
@@ -2625,17 +2638,17 @@ def test_gpu_summary_gives_each_policy_against_replicas_as_recorded(tmp_path):
     bundle = _spike_above_capacity_bundle(tmp_path / "bundle")
     (run,) = _simulated(tmp_path, bundle, "--per-replica-throughput", "10")
     # node-a throughout; as recorded, fallback nodes billed 35 to 69 and 95 to
-    # 119; under hpa_inference, 32 to 74 and 82 to 119, each kept 9 minutes
+    # 119; under hpa_inference, 37 to 79 and 87 to 119, each kept 9 minutes
     # empty, as the cluster kept node-f1 after its pod's deleted row at 61.
     recorded = (120 * _G5_XLARGE + 60 * _G4DN_XLARGE) / 120 * 8760
-    hpa = (120 * _G5_XLARGE + 81 * _G4DN_XLARGE) / 120 * 8760
-    assert (round(recorded), round(hpa), f"{hpa / recorded - 1:+.1%}") == (11116, 11923, "+7.3%")
+    hpa = (120 * _G5_XLARGE + 76 * _G4DN_XLARGE) / 120 * 8760
+    assert (round(recorded), round(hpa), f"{hpa / recorded - 1:+.1%}") == (11116, 11731, "+5.5%")
     md = (run / "compare.md").read_text()
     # Unmet: 10 a second in minutes 30 to 39 and 80 to 99 as recorded, 30 to
-    # 36 and 80 to 86 under hpa_inference, of 1800 (1200 in the peak minutes).
-    # Pending: 30 to 36 and 80 to 96 as recorded; 31 to 33 and 81 to 83 under
+    # 41 and 80 to 91 under hpa_inference, of 1800 (1200 in the peak minutes).
+    # Pending: 30 to 36 and 80 to 96 as recorded; 36 to 38 and 86 to 88 under
     # hpa_inference, whose second replica serves on the fallback pool for 29
-    # minutes each time.
+    # minutes, then 28 to the end.
     assert (
         "| policy | workloads | unmet demand | unmet demand at peak | avg replicas | cost per year "
         "| idle GPU-hours | cost vs replicas_as_recorded | short of capacity min | fallback min "
@@ -2645,7 +2658,7 @@ def test_gpu_summary_gives_each_policy_against_replicas_as_recorded(tmp_path):
         "| replicas_as_recorded | 1 | 16.7% | 25.0% | 1.25 | $11,116 | 0.5 | +0.0% | 24 | 30 | 15 | 19 |"
         in md
     )
-    assert "| hpa_inference | 1 | 7.8% | 11.7% | 1.48 | $11,923 | 0.4 | +7.3% | 6 | 58 | 6 | 6 |" in md
+    assert "| hpa_inference | 1 | 13.3% | 20.0% | 1.48 | $11,731 | 0.3 | +5.5% | 6 | 57 | 6 | 6 |" in md
     # Per workload, the throughput assumed, the recorded queue time per
     # request (500 ms for 36000 of the 108000 requests) and the minutes
     # flagged under-provisioned beside unmet demand.
@@ -2659,8 +2672,8 @@ def test_gpu_summary_gives_each_policy_against_replicas_as_recorded(tmp_path):
         "| 0.5 | $11,116 | +0.0% | 15 | 19 |"
     ) in md
     assert (
-        "| dev/ml/deployment/triton | hpa_inference | 7.8% | 11.7% |  | 10.0 | 166.7 | 6 | 58 "
-        "| 0.4 | $11,923 | +7.3% | 6 | 6 |"
+        "| dev/ml/deployment/triton | hpa_inference | 13.3% | 20.0% |  | 10.0 | 166.7 | 6 | 57 "
+        "| 0.3 | $11,731 | +5.5% | 6 | 6 |"
     ) in md
     assert "inference_count is served demand" in md
 
@@ -2680,7 +2693,7 @@ def test_gpu_summary_gives_each_policy_against_replicas_as_recorded(tmp_path):
     _cli("report", str(run), str(other), "--out", str(report))
     md = report.read_text()
     assert (
-        md.count("| hpa_inference | 1 | 7.8% | 11.7% | 1.48 | $11,923 | 0.4 | +7.3% | 6 | 58 | 6 | 6 |") == 1
+        md.count("| hpa_inference | 1 | 13.3% | 20.0% | 1.48 | $11,731 | 0.3 | +5.5% | 6 | 57 | 6 | 6 |") == 1
     )
     assert md.count("### Per workload") == 2
 
@@ -2691,7 +2704,7 @@ def test_gpu_compare_json_carries_the_summary_figures(tmp_path):
     settings = json.loads((run / "compare.json").read_text())
     assert settings["policies"] == ["replicas_as_recorded", "hpa_inference"]
     recorded = (120 * _G5_XLARGE + 60 * _G4DN_XLARGE) / 120 * 8760
-    hpa = (120 * _G5_XLARGE + 81 * _G4DN_XLARGE) / 120 * 8760
+    hpa = (120 * _G5_XLARGE + 76 * _G4DN_XLARGE) / 120 * 8760
     by_policy = {
         "replicas_as_recorded": {
             "workloads": 1,
@@ -2708,14 +2721,14 @@ def test_gpu_compare_json_carries_the_summary_figures(tmp_path):
         },
         "hpa_inference": {
             "workloads": 1,
-            "unmet_demand_pct": 140 / 1800,
-            "unmet_demand_at_peak_pct": 140 / 1200,
-            "avg_replicas": 178 / 120,
+            "unmet_demand_pct": 240 / 1800,
+            "unmet_demand_at_peak_pct": 240 / 1200,
+            "avg_replicas": 177 / 120,
             "cost_per_year": hpa,
-            "idle_gpu_hours": 23 / 60,
+            "idle_gpu_hours": 19 / 60,
             "cost_vs_replicas_as_recorded": hpa / recorded - 1,
             "short_of_capacity_min": 6,
-            "fallback_min": 58,
+            "fallback_min": 57,
             "recovery_p50_min": 6.0,
             "recovery_p90_min": 6.0,
         },
@@ -2736,7 +2749,7 @@ def test_gpu_compare_json_carries_the_summary_figures(tmp_path):
     report = tmp_path / "report.md"
     _cli("report", str(run), str(run), "--out", str(report))
     assert (
-        report.read_text().count("| hpa_inference | 1 | 7.8% | 11.7% | 1.48 | $11,923 | 0.4 | +7.3% |") == 2
+        report.read_text().count("| hpa_inference | 1 | 13.3% | 20.0% | 1.48 | $11,731 | 0.3 | +5.5% |") == 2
     )
 
 
@@ -2884,12 +2897,13 @@ def test_thoras_requests_a_node_ahead_of_a_demand_spike_its_forecast_blocks_can_
     # The forecast made at 15 sees the spike at 40 and applies at 20, a
     # resolution later: a node is launched at 20, billed from 21, takes the
     # replica at 23, which serves from 26. The forecast applied at 65 drops
-    # to one replica when the HPA next writes, at 66; the node goes 10 minutes later.
-    assert _thoras_nodes(run) == [1] * 21 + [2] * 55 + [1] * 44
+    # to one replica when the HPA next writes, at 71, having seen the spike
+    # end in the sample at 65; the node goes 10 minutes later.
+    assert _thoras_nodes(run) == [1] * 21 + [2] * 60 + [1] * 39
     row = _scores(run, "thoras")
     assert (row.unmet_demand_pct, row.unmet_demand_at_peak_pct) == (0.0, 0.0)
     assert (row.node_launches, row.short_of_capacity_min) == (1, 3)
-    assert row.avg_replicas == pytest.approx((120 + 40) / 120)
+    assert row.avg_replicas == pytest.approx((120 + 45) / 120)
     settings = json.loads((run / "compare.json").read_text())
     assert settings["forecaster_version"] == "peak-1"
 
@@ -2907,7 +2921,7 @@ def test_thoras_replica_bounds_multiple_of_and_scaling_behavior_change_its_repli
         return _thoras_nodes(r), _scores(r, "thoras")
 
     # minReplicas 2 applies from the first suggestion that moves the
-    # replicas, at 20, and holds the HPA's own minimum of 1 off at 66.
+    # replicas, at 20, and holds the HPA's own minimum of 1 off at 71.
     nodes, _ = run("min", "--thoras-min-replicas", "2")
     assert nodes == [1] * 21 + [2] * 99
     # maxReplicas 1 caps the HPA too: the spike goes unserved.
@@ -2919,9 +2933,9 @@ def test_thoras_replica_bounds_multiple_of_and_scaling_behavior_change_its_repli
     assert nodes == [1] * 21 + [3] * 99
     assert row.node_launches == 2
     # A scale-up threshold of 150% skips the suggestion of 2 replicas from
-    # 1, so the HPA scales up at 41 as hpa_inference does.
+    # 1, so the HPA scales up at 46 as hpa_inference does.
     _, row = run("up", "--thoras-scale-up-percent", "150")
-    assert row.unmet_demand_pct == pytest.approx(70 / 1400)
+    assert row.unmet_demand_pct == pytest.approx(120 / 1400)
     # The operator never applies a scale-down, so its threshold changes nothing.
     default, down = tmp_path / "default", tmp_path / "down"
     _thoras(tmp_path, run="default")
@@ -3010,32 +3024,32 @@ def test_gpu_tuning_picks_each_profiles_settings_on_the_observed_hours_and_score
         "thoras_savings",
     ]
     assert set(rows.days) == {180 / 1440}
-    # Over the observed hours, a forecast over 30 minutes made at 15 sees the
-    # spike at 40 and its second replica serves from 26; over 15 minutes, or
-    # made every 30, it is made at 30 and serves from 41, leaving 10 of the
-    # 2400 inferences a second asked for unmet in each of three spikes
-    # (1.25%), within the savings profile's 2% only. The HPA at 100% of the
-    # per-replica throughput with no buffer keeps a second replica only for
-    # the spike; both modes forecast alike. minReplicas 2, the replicas the
-    # cluster ran, applies once Thoras first raises the replicas, at 35, so
-    # it misses only the first spike's first minute (0.42%, within the
-    # balanced profile's 0.5%) and is billed for less of the observed hours
-    # than a second node launched each hour at 20.
+    # Over the observed hours, the HPA at 100% of the per-replica throughput
+    # with no buffer keeps a second replica only for the spike: it sees each
+    # spike end in the sample at 65 and drops the replica at 71. A forecast
+    # over 30 minutes made at 15 asks for it again at 20, while its node,
+    # kept 10 minutes empty, is still there, so it costs as much as
+    # minReplicas 2, the replicas the cluster ran, which the first of the
+    # cheapest that miss nothing takes, at forecasts over 15 minutes. Over 15
+    # minutes, or made every 30, a forecast is made at 30 and serves from 41,
+    # leaving 10 of the 2400 inferences a second asked for unmet in each of
+    # three spikes (1.25%), within the savings profile's 2% only, and its node
+    # goes between spikes. Both modes forecast alike.
     picks = rows.loc[["thoras_reliability", "thoras_balanced", "thoras_savings"], _PICKS]
     assert picks.reset_index().values.tolist() == [
-        ["thoras_reliability", "balanced", "30m", "15m", "0%", 1, 10.0],
+        ["thoras_reliability", "balanced", "15m", "15m", "0%", 2, 10.0],
         ["thoras_balanced", "balanced", "15m", "15m", "0%", 2, 10.0],
         ["thoras_savings", "balanced", "15m", "15m", "0%", 1, 10.0],
     ]
-    # Scored on the last three hours: the second node is billed from 21 to
-    # 75 of each hour (36 to 75 at 15 minutes), so for 165 (120) of the 180
+    # Scored on the last three hours: at 15 minutes and minReplicas 1 the
+    # second node is billed from 36 to 80 of each hour, so for 135 of the 180
     # minutes, beside node-a throughout; at minReplicas 2 and as recorded,
     # two nodes throughout.
     hour = _G5_XLARGE * 8760 / 180
     assert rows.loc["replicas_as_recorded", "cost_per_year"] == pytest.approx(360 * hour)
-    assert rows.loc["thoras_reliability", "cost_per_year"] == pytest.approx(345 * hour)
+    assert rows.loc["thoras_reliability", "cost_per_year"] == pytest.approx(360 * hour)
     assert rows.loc["thoras_balanced", "cost_per_year"] == pytest.approx(360 * hour)
-    assert rows.loc["thoras_savings", "cost_per_year"] == pytest.approx(300 * hour)
+    assert rows.loc["thoras_savings", "cost_per_year"] == pytest.approx(315 * hour)
     assert rows.loc["thoras_reliability", "unmet_demand_pct"] == 0.0
     assert rows.loc["thoras_savings", "unmet_demand_pct"] == pytest.approx(30 / 2400)
     assert rows.loc["thoras_savings", "unmet_demand_at_peak_pct"] == pytest.approx(30 / 1200)
@@ -3053,10 +3067,10 @@ def test_gpu_tuning_writes_each_profiles_settings_at_the_ast_paths_with_their_fo
         "spec": {
             "horizontal": {
                 "mode": "autonomous",
-                "minReplicas": 1,
+                "minReplicas": 2,
                 "model": {
                     "mode": "balanced",
-                    "forecast_blocks": "30m",
+                    "forecast_blocks": "15m",
                     "forecast_interval": "15m",
                     "forecast_buffer_percentage": "0%",
                     "group": "triton-pool",
@@ -3079,12 +3093,13 @@ def test_gpu_tuning_with_no_candidate_within_the_limit_takes_the_cheapest_that_m
     # maxReplicas 2 serves 20 of the 30 asked for in each spike, so every
     # candidate leaves at least 600 of the 3000 observed unmet (20%), over
     # every profile's limit. Those that serve 2 replicas from the start of
-    # each spike miss that least; of them, the cheapest keeps a second
-    # replica only for the spike, from a forecast over 30 minutes made at
-    # 15. The savings profile no longer takes the cheaper 15 minutes, which
-    # serves a minute late.
+    # each spike miss that least. Each keeps two nodes throughout, as a node
+    # kept 10 minutes empty after a spike is still there for the next
+    # request; the first of them holds two replicas from an HPA target of 9
+    # a replica. The savings profile no longer takes the cheaper 15 minutes
+    # at a target of 10, which serves a minute late.
     picks = rows.loc[["thoras_reliability", "thoras_balanced", "thoras_savings"], _PICKS]
-    assert picks.values.tolist() == [["balanced", "30m", "15m", "0%", 1, 10.0]] * 3
+    assert picks.values.tolist() == [["balanced", "15m", "15m", "0%", 1, 9.0]] * 3
     assert rows.loc["thoras_savings", "unmet_demand_pct"] == pytest.approx(600 / 3000)
     config = json.loads((run / "tuning" / "dev__ml__deployment__triton.json").read_text())
     assert config["profiles"]["savings"]["spec"]["horizontal"]["maxReplicas"] == 2
@@ -3094,15 +3109,15 @@ def test_gpu_summary_gives_the_savings_of_each_tuned_profile_against_replicas_as
     run = _tuned(tmp_path)
     md = (run / "compare.md").read_text()
     # The costs of test_gpu_tuning_picks_each_profiles_settings_on_the_observed_hours_and_scores_the_rest:
-    # 345, 360 and 300 node-minutes of the 360 recorded in the last three hours.
+    # 360, 360 and 315 node-minutes of the 360 recorded in the last three hours.
     assert (
         "## Savings estimate\n\n"
         "| policy | cost per year | replicas_as_recorded cost per year | savings per year | savings "
         "| unmet demand at peak | replicas_as_recorded unmet demand at peak |\n"
         "|---|---|---|---|---|---|---|\n"
-        "| thoras_reliability | $16,891 | $17,625 | $734 | 4.2% | 0.0% | 0.0% |\n"
+        "| thoras_reliability | $17,625 | $17,625 | $0 | 0.0% | 0.0% | 0.0% |\n"
         "| thoras_balanced | $17,625 | $17,625 | $0 | 0.0% | 0.0% | 0.0% |\n"
-        "| thoras_savings | $14,688 | $17,625 | $2,938 | 16.7% | 2.5% | 0.0% |\n"
+        "| thoras_savings | $15,422 | $17,625 | $2,203 | 12.5% | 2.5% | 0.0% |\n"
     ) in md
     assert "1 workloads scored (days 0.125 on), 0 skipped." in md
     assert (
@@ -3122,9 +3137,9 @@ def test_gpu_summary_gives_the_savings_of_each_tuned_profile_against_replicas_as
             "replicas_as_recorded_unmet_demand_at_peak_pct": 0.0,
         }
         for profile, minutes, unmet in (
-            ("reliability", 345, 0.0),
+            ("reliability", 360, 0.0),
             ("balanced", 360, 0.0),
-            ("savings", 300, 30 / 1200),
+            ("savings", 315, 30 / 1200),
         )
     ]
 
@@ -3141,13 +3156,13 @@ def test_gpu_tuning_by_another_rule_than_replay_is_refused(tmp_path):
 def test_gpu_tuning_takes_forecast_blocks_no_shorter_than_the_recorded_time_to_serving(tmp_path):
     # Nodes took 3 minutes to Initialized but 24 to their pod serving, so a
     # 15-minute forecast is too short to be a candidate. The simulated nodes
-    # and pods take as long as in the 6-minute bundle; the savings and
-    # balanced profiles take forecasts over 30 minutes made every 30, as
-    # late and as cheap as their 15-minute picks there.
+    # and pods take as long as in the 6-minute bundle; the savings profile
+    # takes forecasts over 30 minutes made every 30, as late and as cheap as
+    # its 15-minute pick there.
     rows = pd.read_csv(_tuned(tmp_path, serving=24) / "compare.csv").set_index("policy")
     picks = rows.loc[["thoras_reliability", "thoras_balanced", "thoras_savings"], _PICKS]
     assert picks.values.tolist() == [
         ["balanced", "30m", "15m", "0%", 1, 10.0],
-        ["balanced", "30m", "30m", "0%", 2, 10.0],
+        ["balanced", "30m", "15m", "0%", 1, 10.0],
         ["balanced", "30m", "30m", "0%", 1, 10.0],
     ]

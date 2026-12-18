@@ -117,7 +117,8 @@ a workload on an unpriced instance type is skipped.
 HPA/KEDA-style scaler on inference rate per replica (`HPA`), on a GPU fleet
 simulated minute by minute over the recording's grid (`_Fleet`). It starts
 from the nodes billed and the replicas ready in the first minute. Each
-minute the scaler sets the replicas; a new one goes on a node with a free
+minute the scaler sets the replicas, seeing a sample's rate from the minute
+it is taken, not over the interval it is held for; a new one goes on a node with a free
 slot, running before launching and the highest-weight pool first, and the
 rest launch nodes in the highest-weight pool with an instance type that
 fits. A launch in a pool is refused in any minute the recording shows a
@@ -892,9 +893,10 @@ class HPA:
     max_replicas: int | None = None
 
     def replicas(self, demand: np.ndarray, throughput: float, initial: int) -> np.ndarray:
-        """Desired replicas per minute. Each minute reads demand `lag_min`
-        before; a scale-down takes the highest recommendation of the last
-        `scale_down_stabilization_min` minutes; a gap holds the last one."""
+        """Desired replicas per minute. Each minute reads demand as it was
+        seen `lag_min` before (`_seen`); a scale-down takes the highest
+        recommendation of the last `scale_down_stabilization_min` minutes; a
+        gap, or no sample yet, holds the last one."""
         target = throughput * self.target_utilization
         current = recommended = max(initial, self.min_replicas)
         history, desired = [], np.zeros(len(demand), int)
@@ -1043,6 +1045,14 @@ class Thoras:
                 current = self._bounded(max(s, current), hpa)
             desired[t] = current
         return desired
+
+
+def _seen(demand: np.ndarray, every_min: int) -> np.ndarray:
+    """Demand per minute as a scaler sees it: a sample's rate, held over the
+    interval it ends, is seen from the sample on, until the next. Samples are
+    taken every `every_min` from the first minute; empty before the first."""
+    last = np.arange(len(demand)) // every_min * every_min - 1
+    return np.where(last >= 0, demand[np.maximum(last, 0)], np.nan)
 
 
 def _minutes(seconds: float | None) -> int:
@@ -1503,13 +1513,12 @@ def compare(
         predictions, every = forecast(model.mode, model.forecast_blocks)
         target = throughput * h.target_utilization
         suggested, starts = model.suggestions(predictions, every, w.resolution_min, target, on.usage.index)
-        return model.replicas(
-            on.usage.demand.to_numpy(dtype=float), suggested, starts, h, throughput, initial
-        )
+        seen = _seen(on.usage.demand.to_numpy(dtype=float), w.resolution_min)
+        return model.replicas(seen, suggested, starts, h, throughput, initial)
 
     desired, extra = {}, {}
     if "hpa_inference" in policies:
-        desired["hpa_inference"] = hpa_model.replicas(demand, throughput, initial)
+        desired["hpa_inference"] = hpa_model.replicas(_seen(demand, w.resolution_min), throughput, initial)
     if "thoras" in policies:
         model = Thoras(**(thoras or {}))
         desired["thoras"] = thoras_replicas(model, hpa_model, w)
