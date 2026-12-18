@@ -3041,6 +3041,17 @@ def test_thoras_raises_the_forecast_by_its_buffer_percentage(tmp_path):
     assert nodes == [1] * 6 + [2] * 15 + [3] * 54 + [2] * 45
 
 
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_gpu_extract_and_compare_give_timedeltas_a_unit(tmp_path):
+    bundle = _with_runs(_fleet_bundle(tmp_path / "bundle"), _runs(120, errored={("triton", 70)}))
+    _extract_gpu(tmp_path, bundle)
+    assert set(pd.read_csv(_thoras(tmp_path) / "compare.csv").policy) == {
+        "replicas_as_recorded",
+        "hpa_inference",
+        "thoras",
+    }
+
+
 def test_thoras_skips_a_workload_without_forecasts_at_its_forecast_blocks(tmp_path):
     run = _thoras(tmp_path, blocks="60")
     assert pd.read_csv(run / "compare_skipped.csv").values.tolist() == [

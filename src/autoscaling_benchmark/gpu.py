@@ -193,7 +193,7 @@ MIN_DAYS = 1.0  # as savings-preview extraction
 MAX_GAP = 0.05  # share of a workload's window in collection gaps above which it is skipped
 QUEUE_MS = 100.0  # queue time per request above which a minute counts as under-provisioned
 SERIES = ["namespace", "pod", "instance", "model", "version"]
-SAMPLES_WITHOUT_METRICS = pd.Timedelta("1h")  # DCGM and Triton history without include-metrics
+SAMPLES_WITHOUT_METRICS = pd.Timedelta(1, "h")  # DCGM and Triton history without include-metrics
 
 
 class _Bundle:
@@ -287,7 +287,7 @@ def _gaps(runs: pd.DataFrame, every_min: float) -> pd.DatetimeIndex:
     gaps = pd.DatetimeIndex([], tz="UTC")
     if runs.empty or not every_min > 0:
         return gaps
-    every = pd.Timedelta(minutes=round(every_min))
+    every = pd.Timedelta(round(every_min), "min")
     runs = runs[runs.source.isin(["triton", "storage"])]
     runs = runs.assign(tick=pd.to_datetime(runs.started_at, utc=True).dt.floor(every))
     paused = runs.detail.str.startswith("paused:")
@@ -1106,7 +1106,7 @@ class Thoras:
                 f"at most forecast_blocks {self.forecast_blocks}m"
             )
         p = predictions.iloc[:: interval // every_min]
-        at = grid.get_indexer(pd.DatetimeIndex(p.timestamp) + pd.Timedelta(minutes=lag_min))
+        at = grid.get_indexer(pd.DatetimeIndex(p.timestamp) + pd.Timedelta(lag_min, "min"))
         buffered = p.prediction.to_numpy(dtype=float) * (1 + self.forecast_buffer_percentage)
         suggested = np.full(len(grid), -1)
         starts = np.zeros(len(grid), bool)
