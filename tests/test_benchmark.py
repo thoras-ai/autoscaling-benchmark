@@ -2254,6 +2254,66 @@ def test_replicas_as_recorded_costs_billed_gpu_nodes_and_counts_idle_gpu_hours(t
     assert row.idle_gpu_hours == pytest.approx((9 + 15) / 60)
 
 
+def _shared_nodes_bundle(path):
+    """A deployment's two pods on 4-slot time-sliced g5.xlarge nodes, beside
+    pods of other workloads. node-s holds a pod of the deployment and one of
+    a statefulset throughout. node-p holds the deployment's second pod until
+    it is deleted at 60, then from 70 a pod of another statefulset, deleted
+    at 78; its NodeClaim goes at 80, and a new one takes the node's name
+    from 83 for that statefulset."""
+    owner = "ReplicaSet/triton-7d9f8c6b5"
+    a1, a2 = "triton-7d9f8c6b5-aaaaa", "triton-7d9f8c6b5-bbbbb"
+
+    def claim(name, node, created, deleting=None):
+        return _nodeclaim(
+            name,
+            "gpu",
+            "g5.xlarge",
+            node=node,
+            created=created,
+            launched=created + 1,
+            registered=created + 2,
+            initialized=created + 3,
+            deleting=deleting,
+        )
+
+    transitions = [
+        *claim("gpu-s", "node-s", -10),
+        *claim("gpu-p", "node-p", -10, deleting=80),
+        *claim("gpu-q", "node-p", 82),
+        *_pod(a1, owner, node="node-s", created=-10, scheduled=-7, ready=[(-4, "True")]),
+        *_pod(a2, owner, node="node-p", created=-10, scheduled=-7, ready=[(-4, "True")], deleting=60),
+        *_pod("embed-0", "StatefulSet/embed", node="node-s", created=-10, scheduled=-7, ready=[(-4, "True")]),
+        *_pod(
+            "rerank-0", "StatefulSet/rerank", node="node-p", created=65, scheduled=70, ready=[(72, "True")]
+        ),
+        *_pod("rerank-0", "StatefulSet/rerank", node="node-p", deleting=78),
+        *_pod(
+            "rerank-1", "StatefulSet/rerank", node="node-p", created=84, scheduled=85, ready=[(88, "True")]
+        ),
+    ]
+    nodes = [
+        _inventory("Node", "node-s", "g5.xlarge", 4, "gpu", node="node-s"),
+        _inventory("Node", "node-p", "g5.xlarge", 4, "gpu", node="node-p"),
+    ]
+    triton = [*_triton(a1, [5] * 24, start=0), *_triton(a2, [5] * 12, start=0)]
+    return _gpu_bundle(path, transitions, triton, nodes=nodes, nodepools=[_nodepool("gpu", 10)])
+
+
+def test_a_shared_gpu_node_is_billed_to_each_workload_by_its_share(tmp_path):
+    out = _compare_gpu_run(tmp_path, _shared_nodes_bundle(tmp_path / "bundle"))
+    row = _recorded(out).set_index("workload").loc["dev/ml/deployment/triton"]
+    # Half of node-s, the statefulset's pod holding the other half, for 120
+    # minutes; all of node-p while its pod is there, 0 to 59, and while it
+    # is empty after, 60 to 69, but none of it once the other statefulset's
+    # pod is on it, nor of the NodeClaim that reused its name.
+    assert row.cost_per_year == pytest.approx((60 + 70) * _G5_XLARGE / 120 * 8760)
+    assert row.avg_gpu_nodes == pytest.approx((60 + 70) / 120)
+    # Its share of the slots, 2 of node-s's 4 and all 4 of node-p's, less
+    # the GPUs its serving pods hold: two until 60, then one.
+    assert row.idle_gpu_hours == pytest.approx((2 * 120 + 4 * 70 - (2 * 60 + 60)) / 60)
+
+
 def _price_file(path, prices):
     """A --gpu-prices file: cloud -> types -> on-demand $ an hour."""
     path.write_text(json.dumps({cloud: {"types": types} for cloud, types in prices.items()}))

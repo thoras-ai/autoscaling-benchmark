@@ -10,7 +10,7 @@ layout `--data` reads:
     OUT/workloads/<name>.parquet   one row per workload, of workload_type "gpu"
     OUT/usage/<name>.parquet       demand and what the cluster ran, per minute
     OUT/fleet/<name>.json          the GPU fleet facts the cluster recorded
-    OUT/nodes/<name>.parquet       each workload's GPU nodes, per minute billed or serving
+    OUT/nodes/<name>.parquet       each workload's GPU nodes and share, per minute billed or serving
     OUT/skipped/<name>.csv         the workloads left out, and why
 
 It refuses, writing nothing, an export it can't trust: one without
@@ -64,10 +64,14 @@ GPU nodes follow GPU-DEV.md's stages, Scaled → Launched → Registered →
 Initialized → Serving: Launched, Registered and Initialized are the
 NodeClaim's conditions turning True (its Ready where Initialized is missing),
 and Serving is the first GPU pod on its node turning Ready. A node is billed
-from Launched until its NodeClaim is deleted. A NodeClaim's node pool,
-instance type and capacity type are read from its transition rows. Per
-minute, the usage file also keeps, for the nodes the workload's pods ran on,
-`recorded_gpu_nodes/<pool>/<instance type>` billed and `recorded_node_launches`;
+from Launched until its NodeClaim is deleted. A pod is on a NodeClaim's node
+by name while both exist, so a name a later NodeClaim reuses is another node.
+Each minute a node is billed, a workload's share of it is the GPUs its pods
+on it hold over those all pods on it hold; a minute with no pod on it goes
+to the workloads last on it, or before any, to the first. A NodeClaim's node
+pool, instance type and capacity type are read from its transition rows. Per
+minute, the usage file also keeps the workload's share of GPU nodes billed,
+`recorded_gpu_nodes/<pool>/<instance type>`, and `recorded_node_launches`;
 for the cluster, `recorded_insufficient_capacity/<pool>/<instance type>`, the
 InsufficientCapacityError Events on NodeClaims; for the workload's pods,
 `recorded_failed_scheduling` (FailedScheduling Events mentioning
@@ -105,7 +109,8 @@ and 90th percentile, empty without such an episode. `underprovisioned_min`,
 on `replicas_as_recorded` only, counts the minutes flagged by queue time,
 where unmet demand is a lower bound.
 
-Every workload is also costed at GPU node prices (`fleet_scores`):
+Every workload is also costed at GPU node prices on its share of the nodes
+(`fleet_scores`), a simulated node being the workload's alone:
 `cost_per_year`, `idle_gpu_hours`, the `cloud` its nodes ran on and
 `spot_or_reserved_nodes`, all priced on-demand, and 0 on no cloud without
 billed GPU nodes. Prices are the
@@ -446,20 +451,95 @@ def _spread(events: pd.DataFrame, grid: pd.DatetimeIndex) -> np.ndarray:
     return out.to_numpy()
 
 
-def _billed(claims: pd.DataFrame, grid: pd.DatetimeIndex) -> pd.DataFrame:
-    """GPU nodes billed per minute of `grid`, from Launched until the NodeClaim
-    is deleted, by node pool and instance type, and the nodes launched in each
-    minute. A NodeClaim without a created row was launched before the export."""
+def _on_node(pods: pd.DataFrame) -> pd.DataFrame:
+    """Each pod's node, workload and GPUs held, and when it was on the node:
+    from PodScheduled (its creation without one) until its deletion starts,
+    None where that is outside the export; and when it first turned Ready and
+    was deleted."""
+    rows = []
+    for uid, r in pods.groupby("object_uid"):
+        since = _time(r, "condition", "PodScheduled")
+        rows.append(
+            {
+                "uid": uid,
+                "node": _attribute(r, "node_name"),
+                "workload": r.workload.dropna().iloc[0] if r.workload.notna().any() else None,
+                "gpus": float(_attribute(r, "request/nvidia.com/gpu") or 0),
+                "since": _time(r, "created") if since is None else since,
+                "until": _time(r, "deleting") or _time(r, "deleted"),
+                "ready": _time(r, "condition", "Ready"),
+                "deleted": _time(r, "deleted") or _time(r, "deleting"),
+            }
+        )
+    columns = ["uid", "node", "workload", "gpus", "since", "until", "ready", "deleted"]
+    return pd.DataFrame(rows, columns=columns, dtype=object)
+
+
+def _life(claim) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
+    """A NodeClaim's time under its node name: from its creation (Launched
+    without one) until it is deleted, None where that is outside the export."""
+    return (claim.created if claim.created is not None else claim.Launched), claim.deleted
+
+
+def _span(grid: pd.DatetimeIndex, since, until) -> slice:
+    return slice(
+        grid.searchsorted(since) if since is not None else 0,
+        grid.searchsorted(until) if until is not None else len(grid),
+    )
+
+
+def _later(a, b):
+    return b if a is None else a if b is None else max(a, b)
+
+
+def _earlier(a, b):
+    return b if a is None else a if b is None else min(a, b)
+
+
+def _shares(claims: pd.DataFrame, on_node: pd.DataFrame, grid: pd.DatetimeIndex) -> dict[str, dict]:
+    """Per NodeClaim, each workload's share of it per minute of `grid` it is
+    billed: the GPUs its pods on the node hold over those all pods on it hold.
+    A pod is on a NodeClaim's node by name while both exist, so a name reused
+    by a later NodeClaim is another node. A minute with no pod on the node
+    goes to the workloads last on it, or before any, to the first."""
+    out = {}
+    for uid, c in zip(claims.index, claims.itertuples()):
+        if not c.node_name or (minutes := _billed_minutes(c, grid)) is None:
+            continue
+        born, gone = _life(c)
+        held = {}
+        for p in on_node[on_node.node == c.node_name].itertuples():
+            tenant = p.workload if p.workload is not None else p.uid
+            span = _span(grid, _later(p.since, born), _earlier(p.until, gone))
+            held.setdefault(tenant, np.zeros(len(grid)))[span] += p.gpus
+        if not held:
+            continue
+        total = sum(held.values())
+        billed = np.zeros(len(grid), bool)
+        billed[minutes] = True
+        shares = {}
+        for tenant, gpus in held.items():
+            share = pd.Series(np.where(total > 0, gpus / np.where(total > 0, total, 1), np.nan))
+            share = share[billed].ffill().bfill().reindex(range(len(grid)), fill_value=0.0)
+            shares[tenant] = share.fillna(0.0).to_numpy()
+        out[uid] = shares
+    return out
+
+
+def _billed(claims: pd.DataFrame, shares: dict, workload: str, grid: pd.DatetimeIndex) -> pd.DataFrame:
+    """A workload's share of GPU nodes billed per minute of `grid`, from
+    Launched until the NodeClaim is deleted (`_shares`), by node pool and
+    instance type, and the nodes it shared launched in each minute."""
     launches = np.zeros(len(grid), int)
     columns = {"recorded_node_launches": launches}
-    for c in claims.itertuples():
-        billed = _billed_minutes(c, grid)
-        if billed is None:
+    for uid, by in shares.items():
+        if not by.get(workload, np.zeros(1)).any():
             continue
+        c = claims.loc[uid]
         if c.Launched is not None and grid[0] <= c.Launched < grid[-1] + pd.Timedelta(1, "min"):
             launches[grid.searchsorted(c.Launched, side="right") - 1] += 1
         key = f"recorded_gpu_nodes/{c.nodepool}/{c.instance_type}"
-        columns.setdefault(key, np.zeros(len(grid), int))[billed] += 1
+        columns[key] = columns.get(key, 0.0) + by[workload]
     return pd.DataFrame(columns, index=grid)
 
 
@@ -473,49 +553,57 @@ def _billed_minutes(claim, grid: pd.DatetimeIndex) -> slice | None:
     return slice(grid.searchsorted(since), until)
 
 
-NODE_COLUMNS = ["timestamp", "node", "nodepool", "instance_type", "capacity_type", "billed", "serving"]
+NODE_COLUMNS = [
+    "timestamp",
+    "node",
+    "nodepool",
+    "instance_type",
+    "capacity_type",
+    "billed",
+    "serving",
+    "share",
+]
 
 
-def _nodes(claims: pd.DataFrame, pods: pd.DataFrame, grid: pd.DatetimeIndex) -> pd.DataFrame:
-    """A row per GPU node and minute of `grid` it was billed or serving: billed
-    from Launched until its NodeClaim is deleted, serving while one of `pods`
-    on it (by its `node` column) is Ready."""
+def _nodes(
+    claims: pd.DataFrame, shares: dict, workload: str, pods: pd.DataFrame, grid: pd.DatetimeIndex
+) -> pd.DataFrame:
+    """A row per GPU node and minute of `grid` billed to the workload or
+    serving it: billed with its share of the node (`_shares`), serving while
+    one of its `pods` on the node (by the `node` column) is Ready."""
     parts = []
-    for c in claims.itertuples():
-        billed = np.zeros(len(grid), bool)
-        if (minutes := _billed_minutes(c, grid)) is not None:
-            billed[minutes] = True
-        on_node = pods[pods.node == c.node_name]
-        serving = _replicas(on_node, grid).recorded_ready_replicas.to_numpy() > 0
-        keep = billed | serving
+    for uid, by in shares.items():
+        share = by.get(workload)
+        if share is None or not share.any():
+            continue
+        c = claims.loc[uid]
+        serving = np.zeros(len(grid), bool)
+        life = _span(grid, *_life(c))
+        serving[life] = (_replicas(pods[pods.node == c.node_name], grid).recorded_ready_replicas > 0)[life]
+        keep = (share > 0) | serving
         parts.append(
             pd.DataFrame(
                 {
                     "timestamp": grid[keep],
-                    "node": c.name,
+                    "node": c["name"],
                     "nodepool": c.nodepool,
                     "instance_type": c.instance_type,
                     "capacity_type": c.capacity_type,
-                    "billed": billed[keep],
+                    "billed": share[keep] > 0,
                     "serving": serving[keep],
+                    "share": share[keep],
                 }
             )
         )
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=NODE_COLUMNS)
 
 
-def _fleet(claims, pools, nodes, pods, workload_of) -> dict:
+def _fleet(claims, pools, nodes, pods, on_node, workload_of) -> dict:
     """The recorded fleet facts of a source."""
-    serving, last_pod_deleted = {}, {}  # node -> first pod Ready, last pod deleted
     starts, requests = [], {}
     for uid, rows in pods.groupby("object_uid"):
-        node, w = _attribute(rows, "node_name"), workload_of.get(uid)
+        w = workload_of.get(uid)
         created, ready = _time(rows, "created"), _time(rows, "condition", "Ready")
-        gone = _time(rows, "deleted") or _time(rows, "deleting")
-        if node and ready is not None:
-            serving[node] = min(serving.get(node, ready), ready)
-        if node and gone is not None:
-            last_pod_deleted[node] = max(last_pod_deleted.get(node, gone), gone)
         since = _time(rows, "condition", "PodScheduled")
         since = created if since is None else since
         if since is not None and ready is not None and ready >= since:
@@ -528,16 +616,23 @@ def _fleet(claims, pools, nodes, pods, workload_of) -> dict:
     def seconds(a, b):
         return None if a is None or b is None or b < a else (b - a).total_seconds()
 
+    def within(times, born, gone):
+        return [
+            t for t in times if t is not None and (born is None or t >= born) and (gone is None or t <= gone)
+        ]
+
     nodeclaims = []
     for c in claims.itertuples():
+        born, gone = _life(c)
+        on = on_node[on_node.node == c.node_name] if c.node_name else on_node.iloc[:0]
+        ready = within(on.ready, born, gone)
+        deleted = within(on.deleted, born, gone)
         at = {
             "Launched": c.Launched,
             "Registered": c.Registered,
             "Initialized": c.Initialized,
-            "Serving": serving.get(c.node_name) if c.node_name else None,
+            "Serving": min(ready) if ready else None,
         }
-        if at["Serving"] is not None and c.created is not None and at["Serving"] < c.created:
-            at["Serving"] = None
         nodeclaims.append(
             {
                 "name": c.name,
@@ -546,7 +641,7 @@ def _fleet(claims, pools, nodes, pods, workload_of) -> dict:
                 "capacity_type": c.capacity_type,
                 "node_name": c.node_name,
                 "lead_time_s": {stage: seconds(c.created, at[stage]) for stage in STAGES},
-                "scale_down_delay_s": seconds(last_pod_deleted.get(c.node_name), c.deleted),
+                "scale_down_delay_s": seconds(max(deleted) if deleted else None, c.deleted),
             }
         )
     capacity = {}
@@ -623,6 +718,7 @@ def extract(
     every = samples.groupby(SERIES).time.diff().dt.total_seconds().median() / 60
     gaps = _gaps(_rows(bundle, "gpu_collection_runs"), every)
     node_of = {uid: _attribute(rows, "node_name") for uid, rows in pods.groupby("object_uid")}
+    on_node = _on_node(pods)
     pool_of = {c.node_name: c.nodepool for c in claims.itertuples() if c.node_name}
     is_ice = events.reason.eq("InsufficientCapacityError") if not events.empty else None
 
@@ -651,10 +747,10 @@ def extract(
             if (node := node_of[uid]) in pool_of and pool_of[node] in weights
         }
         u = _replicas(mine, grid, on_fallback).assign(demand=counts.demand, underprovisioned=underprovisioned)
-        nodes = {node_of[uid] for uid in mine.object_uid.unique()} - {""}
-        u = u.join(_billed(claims[claims.node_name.isin(nodes)], grid))
+        shares = _shares(claims, on_node, grid)
+        u = u.join(_billed(claims, shares, w, grid))
         mine = mine.assign(node=mine.object_uid.map(node_of))
-        fleet_minutes.append(_nodes(claims[claims.node_name.isin(nodes)], mine, grid).assign(workload=w))
+        fleet_minutes.append(_nodes(claims, shares, w, mine, grid).assign(workload=w))
         if is_ice is not None:
             ice = events[is_ice & (events.involved_kind == "NodeClaim")]
             for (pool, itype), e in ice.groupby(
@@ -701,7 +797,12 @@ def extract(
     usage = usage[head + [c for c in usage.columns if c.startswith("recorded_") and c not in head]]
     kept = set(table.workload)
     fleet = _fleet(
-        claims, pools, _rows(bundle, "gpu_nodes"), pods, {u: w for u, w in by_uid.items() if w in kept}
+        claims,
+        pools,
+        _rows(bundle, "gpu_nodes"),
+        pods,
+        on_node,
+        {u: w for u, w in by_uid.items() if w in kept},
     )
     for kind, df in (("workloads", table), ("usage", usage)):
         (out / kind).mkdir(parents=True, exist_ok=True)
@@ -764,19 +865,20 @@ def prices(override: str | None = None) -> dict[str, dict[str, float]]:
 
 
 def fleet_scores(nodes: pd.DataFrame, held_gpus: pd.Series, gpu_capacity: dict, prices: dict) -> dict:
-    """Cost and idle GPU-hours of a GPU fleet over the minutes of `held_gpus`,
-    the GPUs its serving replicas hold in each, whether the fleet was recorded
-    or simulated. `nodes` has a row per node and minute it was billed or
-    serving (NODE_COLUMNS).
+    """Cost and idle GPU-hours of a workload's GPU fleet over the minutes of
+    `held_gpus`, the GPUs its serving replicas hold in each, whether the
+    fleet was recorded or simulated. `nodes` has a row per node and minute
+    it was billed or serving, with the workload's share of the node
+    (NODE_COLUMNS); a simulated node is the workload's alone, share 1.
 
-    `cost_per_year` is billed node-hours at the instance type's on-demand
-    price, scaled to a year, on the one cloud whose prices list the fleet's
-    instance types; spot and reserved nodes are priced on-demand too and
-    counted in `spot_or_reserved_nodes`. `idle_gpu_hours` are GPU-hours on
-    billed nodes not held by a serving replica, at `gpu_capacity` GPUs a node
-    (time-sliced slots); empty when a type's capacity or the GPUs held are
-    unknown. A fleet with an unpriced instance type raises Skip; one with no
-    billed nodes scores 0 on no cloud."""
+    `cost_per_year` is the billed share of node-hours at the instance type's
+    on-demand price, scaled to a year, on the one cloud whose prices list the
+    fleet's instance types; spot and reserved nodes are priced on-demand too
+    and counted in `spot_or_reserved_nodes`. `idle_gpu_hours` are the billed
+    share of GPU-hours, at `gpu_capacity` GPUs a node (time-sliced slots),
+    not held by a serving replica; empty when a type's capacity or the GPUs
+    held are unknown. A fleet with an unpriced instance type raises Skip; one
+    with no billed nodes scores 0 on no cloud."""
     nodes = nodes[nodes.timestamp.isin(held_gpus.index)]
     billed = nodes[nodes.billed]
     if billed.empty:
@@ -787,16 +889,17 @@ def fleet_scores(nodes: pd.DataFrame, held_gpus: pd.Series, gpu_capacity: dict, 
         raise Skip(f"no GPU price for instance type {', '.join(unpriced)}")
     if len(clouds := sorted({cloud_of[t] for t in types})) > 1:
         raise Skip(f"GPU nodes on more than one cloud ({', '.join(clouds)})")
-    hourly = billed.instance_type.map(lambda t: prices[cloud_of[t]][t])
+    share = billed.share.astype(float) if "share" in billed else 1.0
+    hourly = billed.instance_type.map(lambda t: prices[cloud_of[t]][t]) * share
     idle = np.nan
     if all(t in gpu_capacity for t in set(nodes.instance_type)) and held_gpus.notna().all():
 
-        def gpus(rows):
-            per_node = rows.instance_type.map(gpu_capacity)
+        def gpus(rows, share=1.0):
+            per_node = rows.instance_type.map(gpu_capacity) * share
             return per_node.groupby(rows.timestamp).sum().reindex(held_gpus.index, fill_value=0)
 
         held = np.minimum(held_gpus, gpus(nodes[nodes.serving]))
-        idle = float((gpus(billed) - held).clip(lower=0).sum() / 60)
+        idle = float((gpus(billed, share) - held).clip(lower=0).sum() / 60)
     return {
         "cloud": clouds[0],
         "cost_per_year": float(hourly.sum() / len(held_gpus) * HOURS_PER_YEAR),
@@ -1280,6 +1383,7 @@ class _Fleet:
                         "capacity_type": x["capacity_type"],
                         "billed": [m in billed_at for m in minutes],
                         "serving": [m in serving_at for m in minutes],
+                        "share": [float(m in billed_at) for m in minutes],
                     }
                 )
             )
