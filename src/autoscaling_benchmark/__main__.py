@@ -112,7 +112,7 @@ def _write_summary(out: Path, command: str, text: str) -> None:
 
 def _compare(command: str, args: argparse.Namespace, opts: dict) -> None:
     kind = _type(args, command)
-    df, skipped = _run(command, args, opts)
+    df, skipped = _run(command, args, opts | kind.options(command, args))
     if df.empty:
         return
     _write_summary(args.out, command, kind.summaries[command](df, skipped, args))
@@ -238,6 +238,8 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         help="JSON of on-demand $ an hour by cloud and instance type, in place of the bundled GPU prices",
     )
+    for name in harness.TYPES:
+        harness.get(name).add_arguments("compare", c)
     c.set_defaults(fn=cmd_compare)
 
     common(sub.add_parser("cost-curve", help="Thoras at uniform buffers vs the baselines")).set_defaults(

@@ -40,6 +40,10 @@ class WorkloadType:
     # command -> fn(rows, skipped, args) -> Markdown summary
     summaries: dict[str, Callable] = field(default_factory=dict)
     add_commands: Callable = lambda subparsers: None  # its extract-* commands
+    # (command, parser) -> None: that command's options for this type's sources
+    add_arguments: Callable = lambda command, parser: None
+    # (command, args) -> the options it passes to that command's comparison
+    options: Callable = lambda command, args: {}
     scenarios: bool = False  # whether --scenario applies
 
 

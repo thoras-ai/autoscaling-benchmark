@@ -2268,3 +2268,205 @@ def test_gpu_prices_are_refused_on_a_cpu_source(tmp_path):
     with pytest.raises(SystemExit, match="--gpu-prices is for gpu workloads, not cpu"):
         _cli("compare", "--data", str(cpu), "--out", str(tmp_path / "run"), "--gpu-prices", str(prices))
     assert not (tmp_path / "run").exists()
+
+
+def _fleet_bundle(path, claims=(), events=(), queue_ms=0.0):
+    """A deployment asked for 10 inferences a second, 20 in minutes 40 to 59,
+    on 1-GPU nodes from two pools: gpu-preferred (weight 50, g5.xlarge) and
+    gpu-fallback (weight 10, g4dn.xlarge). Its first replica serves
+    throughout on node-a. A second, created at 20 and Ready at 26 on node-b,
+    is deleted at 60, and node-b goes 10 minutes later. Every recorded node
+    took 1 minute to Launched and 3 to Initialized, every pod 6 to Ready.
+    Each request waits `queue_ms` in Triton's queue."""
+    p1, p2 = "triton-7d9f8c6b5-aaaaa", "triton-7d9f8c6b5-bbbbb"
+    owner = "ReplicaSet/triton-7d9f8c6b5"
+    transitions = [
+        *_nodeclaim(
+            "gpu-a",
+            "gpu-preferred",
+            "g5.xlarge",
+            node="node-a",
+            created=-10,
+            launched=-9,
+            registered=-8,
+            initialized=-7,
+        ),
+        *_nodeclaim(
+            "gpu-b",
+            "gpu-preferred",
+            "g5.xlarge",
+            node="node-b",
+            created=20,
+            launched=21,
+            registered=22,
+            initialized=23,
+            deleting=71,
+        ),
+        *_pod(p1, owner, node="node-a", created=-10, scheduled=-7, ready=[(-4, "True")]),
+        *_pod(p2, owner, node="node-b", created=20, scheduled=23, ready=[(26, "True")], deleting=60),
+        *claims,
+    ]
+    nodes = [
+        _inventory("Node", "node-a", "g5.xlarge", 1, "gpu-preferred", node="node-a"),
+        _inventory("Node", "node-f", "g4dn.xlarge", 1, "gpu-fallback", node="node-f"),
+    ]
+    nodepools = [
+        _nodepool("gpu-preferred", 50, ["g5.xlarge"]),
+        _nodepool("gpu-fallback", 10, ["g4dn.xlarge"]),
+    ]
+    queued = queue_ms * 1000 * 10 * 300  # each interval's 3000 requests waiting queue_ms each
+    triton = [
+        *_counting(_triton(p1, [10] * 24, start=0), "queue_duration_us", [queued] * 24),
+        *_counting(_triton(p2, [10] * 4, start=40), "queue_duration_us", [queued] * 4),
+    ]
+    return _gpu_bundle(path, transitions, triton, nodes=nodes, nodepools=nodepools, events=events)
+
+
+def _simulated(tmp_path, bundle, *flags, runs=("run",)):
+    """compare on the extracted bundle, hpa_inference at 100% of the
+    per-replica throughput, once per run directory."""
+    _, usage = _extract_gpu(tmp_path, bundle)
+    for run in runs:
+        argv = ["compare", "--data", str(usage), "--out", str(tmp_path / run), "--workers", "1"]
+        _cli(
+            *argv, "--policies", "replicas_as_recorded,hpa_inference", "--hpa-target-utilization", "1", *flags
+        )
+    return [tmp_path / run for run in runs]
+
+
+def _scores(run, policy="hpa_inference"):
+    rows = pd.read_csv(run / "compare.csv")
+    return rows[rows.policy == policy].set_index("workload").loc["dev/ml/deployment/triton"]
+
+
+def _nodes(run, column="billed", instance_type="g5.xlarge"):
+    """hpa_inference's nodes of one instance type billed (or serving) in each minute."""
+    n = pd.read_parquet(run / "nodes" / "dev__ml__deployment__triton.parquet")
+    n = n[(n.policy == "hpa_inference") & (n.instance_type == instance_type) & n[column]]
+    minute = (n.timestamp - _T0) // pd.Timedelta(1, "min")
+    return minute.value_counts().reindex(range(120), fill_value=0).tolist()
+
+
+def test_hpa_inference_launches_a_node_and_removes_it_after_the_recorded_scale_down_delay(tmp_path):
+    (run,) = _simulated(tmp_path, _fleet_bundle(tmp_path / "bundle"))
+    # Demand doubles at 40; a minute later the HPA asks for a second replica,
+    # whose node is billed from 42 (Launched), takes it at 44 (Initialized)
+    # and serves from 50. Demand halves at 60; the HPA holds 2 until 66, then
+    # the node is empty and goes 10 minutes later, the recorded delay.
+    assert _nodes(run) == [1] * 42 + [2] * 34 + [1] * 44
+    assert _nodes(run, "serving") == [1] * 50 + [2] * 16 + [1] * 54
+    assert _scores(run).to_dict() == pytest.approx(
+        {
+            "policy": "hpa_inference",
+            "days": 120 / 1440,
+            "per_replica_throughput": 10.0,
+            "queue_ms_per_request": 0.0,
+            "unmet_demand_pct": 100 / 1400,
+            "unmet_demand_at_peak_pct": 100 / 400,
+            "avg_replicas": (120 + 16) / 120,
+            "cloud": "aws",
+            "cost_per_year": (120 + 34) * _G5_XLARGE / 120 * 8760,
+            "idle_gpu_hours": (34 - 16) / 60,
+            "spot_or_reserved_nodes": 0,
+            "short_of_capacity_min": 3,
+            "insufficient_capacity_min": 0,
+            "fallback_min": 0,
+            "node_launches": 1,
+            "avg_gpu_nodes": (120 + 34) / 120,
+            "recorded_failures": pytest.approx(float("nan"), nan_ok=True),
+        },
+        nan_ok=True,
+    )
+
+    (shorter,) = _simulated(
+        tmp_path, _fleet_bundle(tmp_path / "again"), "--node-scale-down-delay-min", "3", runs=("short",)
+    )
+    assert _nodes(shorter) == [1] * 42 + [2] * 27 + [1] * 51
+
+
+def _refused(name, pool, first, last):
+    """A NodeClaim of `pool` that never launched, and the InsufficientCapacityError
+    Events Karpenter recorded for it once a minute from `first` to `last`."""
+    claim = _nodeclaim(name, pool, created=first, deleting=last + 1)
+    message = "Failed to launch node claim, insufficient capacity"
+    return claim, _event(
+        "InsufficientCapacityError", "NodeClaim", name, message, last - first + 1, first, last
+    )
+
+
+def test_hpa_inference_falls_back_to_the_lower_weight_pool_in_a_recorded_capacity_error_streak(tmp_path):
+    preferred, preferred_ice = _refused("gpu-p-refused", "gpu-preferred", 40, 59)
+    fallback, fallback_ice = _refused("gpu-f-refused", "gpu-fallback", 40, 44)
+    bundle = _fleet_bundle(tmp_path / "bundle", [*preferred, *fallback], [preferred_ice, fallback_ice])
+    (run,) = _simulated(tmp_path, bundle)
+    # Asked for at 41, the second replica finds both pools refusing launches
+    # until the fallback pool takes one at 45. Its node is billed from 46 and
+    # takes the replica at 48, which serves from 54 until the HPA drops it
+    # at 66; the node goes 10 minutes later.
+    assert _nodes(run, instance_type="g4dn.xlarge") == [0] * 46 + [1] * 30 + [0] * 44
+    assert _nodes(run, "serving", instance_type="g4dn.xlarge") == [0] * 54 + [1] * 12 + [0] * 54
+    row = _scores(run)
+    assert row.short_of_capacity_min == 7
+    assert row.insufficient_capacity_min == 5
+    assert row.fallback_min == 12
+    assert row.node_launches == 1
+
+
+def _lead_time_spread_bundle(path):
+    """_fleet_bundle with five more g5.xlarge NodeClaims, Initialized 2, 3, 4,
+    5 and 6 minutes after creation, and a g4dn.xlarge one after 40."""
+    claims = [
+        *(
+            row
+            for k in range(2, 7)
+            for row in _nodeclaim(
+                f"gpu-p{k}", "gpu-preferred", "g5.xlarge", created=80, launched=81, initialized=80 + k
+            )
+        ),
+        *_nodeclaim("gpu-f1", "gpu-fallback", "g4dn.xlarge", created=80, launched=81, initialized=120),
+    ]
+    return _fleet_bundle(path, claims)
+
+
+def test_hpa_inference_draws_lead_times_from_the_recorded_spread_and_repeats_with_its_seed(tmp_path):
+    first, again = _simulated(tmp_path, _lead_time_spread_bundle(tmp_path / "bundle"), runs=("a", "b"))
+    # One launch, at 41: its replica is pending until the node is Initialized,
+    # drawn from the seven g5.xlarge NodeClaims, 2 to 6 minutes.
+    assert 2 <= _scores(first).short_of_capacity_min <= 6
+    assert (first / "compare.csv").read_text() == (again / "compare.csv").read_text()
+    name = "nodes/dev__ml__deployment__triton.parquet"
+    pd.testing.assert_frame_equal(pd.read_parquet(first / name), pd.read_parquet(again / name))
+
+
+def test_per_replica_throughput_sets_the_replicas_demand_needs_and_queue_time_is_reported_beside_it(tmp_path):
+    bundle = _fleet_bundle(tmp_path / "bundle", queue_ms=2.5)
+    (estimated,) = _simulated(tmp_path, bundle, runs=("estimated",))
+    (given,) = _simulated(tmp_path, bundle, "--per-replica-throughput", "5", runs=("given",))
+    per_workload = tmp_path / "throughput.csv"
+    per_workload.write_text("workload,per_replica_throughput\ndev/ml/deployment/triton,20\n")
+    flags = "--per-replica-throughput", "5", "--per-replica-throughput-file", str(per_workload)
+    (filed,) = _simulated(tmp_path, bundle, *flags, runs=("filed",))
+
+    for run, throughput, launches in ((estimated, 10, 1), (given, 5, 3), (filed, 20, 0)):
+        for policy in ("replicas_as_recorded", "hpa_inference"):
+            row = _scores(run, policy)
+            assert (row.per_replica_throughput, row.queue_ms_per_request) == (throughput, 2.5)
+        # At 5 a second a replica, 2 replicas from the start and 4 in the peak;
+        # at 20 one serves throughout.
+        assert _scores(run).node_launches == launches
+    assert _scores(filed).avg_replicas == 1.0
+
+
+def test_hpa_inference_is_asked_for_and_needs_a_recorded_gpu_fleet(tmp_path):
+    _, usage = _extract_gpu(tmp_path, _rollout_bundle(tmp_path / "bundle"))
+    out = tmp_path / "run"
+    argv = ["compare", "--data", str(usage), "--out", str(out), "--workers", "1"]
+    with pytest.raises(SystemExit, match="unknown GPU policy hpa"):
+        _cli(*argv, "--policies", "hpa")
+    _cli(*argv, "--policies", "replicas_as_recorded,hpa_inference")
+    assert set(pd.read_csv(out / "compare.csv").policy) == {"replicas_as_recorded"}
+    assert not (out / "nodes").exists()
+    assert (
+        "hpa_inference not simulated for 2 workloads without a recorded GPU fleet"
+        in (out / "compare.md").read_text()
+    )

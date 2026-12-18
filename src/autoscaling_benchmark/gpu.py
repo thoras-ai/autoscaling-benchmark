@@ -103,13 +103,36 @@ billed GPU nodes. Prices are the
 bundled gpu_prices.json (EC2 on-demand, us-east-1, as the Thoras product
 prices nodes), with any `--gpu-prices` file's instance types in their place;
 a workload on an unpriced instance type is skipped.
+
+With `--policies` asking for it, `compare` also scores `hpa_inference`, an
+HPA/KEDA-style scaler on inference rate per replica (`HPA`), on a GPU fleet
+simulated minute by minute over the recording's grid (`_Fleet`). It starts
+from the nodes billed and the replicas ready in the first minute. Each
+minute the scaler sets the replicas; a new one goes on a node with a free
+slot, running before launching and the highest-weight pool first, and the
+rest launch nodes in the highest-weight pool with an instance type that
+fits. A launch in a pool is refused in any minute the recording shows a
+capacity error on that pool, and tried in the next pool by weight; refused
+everywhere, it is retried the next minute. A node is billed from Launched
+and takes replicas from Initialized, at the minutes after launch of a
+recorded NodeClaim of that instance type (of any type below 5), drawn with
+`--seed`; a replica then serves after a drawn recorded pod start time. A
+node without replicas is removed after the node scale-down delay, the
+recorded median unless `--node-scale-down-delay-min` is given. The fleet is
+kept in the recording's shape and scored by the same function; its nodes
+per minute, billed or serving, are written to OUT/nodes/<workload>.parquet.
+The per-replica throughput comes from `--per-replica-throughput-file`, else
+`--per-replica-throughput`, else the estimate, with the recorded queue time
+per request (`queue_ms_per_request`) beside it.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import math
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -615,6 +638,7 @@ def extract(
             ]
             u["recorded_failed_scheduling"] = _spread(failed, grid)
         u["recorded_failures"] = counts.failures
+        u["recorded_queue_us"], u["recorded_requests"] = counts.queue_us, counts.requests
         usage.append(u.rename_axis("timestamp").reset_index().assign(trace=name, workload=w))
         table.append(
             {
@@ -746,39 +770,370 @@ def fleet_scores(nodes: pd.DataFrame, held_gpus: pd.Series, gpu_capacity: dict, 
     }
 
 
-def compare(w: Workload, out: Path, gpu_prices: str | None = None, **_) -> list[dict]:
-    sampled = w.usage.demand.notna()
-    r = w.recorded[sampled]
-    demand = w.usage.demand[sampled].to_numpy(dtype=float)
+def _scores(
+    w: Workload, policy: str, ran: pd.DataFrame, nodes: pd.DataFrame, throughput: float, price: dict, **extra
+) -> dict:
+    """A policy's scores from the fleet it ran: per minute in the shape the
+    recording keeps (`recorded_` dropped), and its nodes per minute
+    (NODE_COLUMNS), over the minutes outside gaps."""
+    sampled = w.usage.demand.notna().to_numpy()
+    r = ran[sampled]
+    demand = w.usage.demand.to_numpy(dtype=float)[sampled]
     ready = r.ready_replicas.to_numpy(dtype=float)
-    serving = ready > 0
-    throughput = float(np.percentile(demand[serving] / ready[serving], 95))
     unmet = np.maximum(demand - ready * throughput, 0.0)
     peak = demand >= np.percentile(demand, 95)
     row = {
         "workload": w.name,
-        "policy": "replicas_as_recorded",
+        "policy": policy,
         "days": len(demand) / 1440,
         "per_replica_throughput": throughput,
+        **extra,
         "unmet_demand_pct": unmet.sum() / demand.sum(),
         "unmet_demand_at_peak_pct": unmet[peak].sum() / demand[peak].sum(),
         "avg_replicas": ready.mean(),
     }
-    nodes = w.nodes if w.nodes is not None else pd.DataFrame(columns=NODE_COLUMNS)
     request = (w.fleet or {}).get("gpu_request", {}).get(w.name, np.nan)
     capacity = (w.fleet or {}).get("gpu_capacity", {})
-    row |= fleet_scores(nodes, r.ready_replicas * request, capacity, prices(gpu_prices))
+    row |= fleet_scores(nodes, r.ready_replicas * request, capacity, price)
     pending = r.pending_replicas.to_numpy() > 0
     refused = r.filter(like="insufficient_capacity/").sum(axis=1).to_numpy() > 0
-    row |= {
+    return row | {
         "short_of_capacity_min": int(pending.sum()),
         "insufficient_capacity_min": int((pending & refused).sum()),
         "fallback_min": int((r.fallback_replicas.to_numpy() > 0).sum()),
         "node_launches": int(r.node_launches.sum()),
         "avg_gpu_nodes": r.filter(like="gpu_nodes/").sum(axis=1).mean(),
-        "recorded_failures": r.failures.sum(),
+        "recorded_failures": r.failures.sum() if "failures" in r else np.nan,
     }
-    return [row]
+
+
+def _throughput(w: Workload, per_replica_throughput: float | None, per_replica_throughput_file) -> float:
+    """Inferences a second one replica serves: the workload's line in the
+    file, else the run's value, else the 95th percentile of the recorded rate
+    per ready replica."""
+    if per_replica_throughput_file:
+        given = pd.read_csv(per_replica_throughput_file).set_index("workload").per_replica_throughput
+        if w.name in given:
+            return float(given[w.name])
+    if per_replica_throughput:
+        return float(per_replica_throughput)
+    sampled = w.usage.demand.notna().to_numpy()
+    demand = w.usage.demand.to_numpy(dtype=float)[sampled]
+    ready = w.recorded.ready_replicas.to_numpy(dtype=float)[sampled]
+    serving = ready > 0
+    return float(np.percentile(demand[serving] / ready[serving], 95))
+
+
+@dataclass(frozen=True)
+class HPA:
+    """An HPA or KEDA scaler on inference rate per replica."""
+
+    target_utilization: float = 0.7  # of the per-replica throughput, as hpa_cpu's 70%
+    lag_min: int = 1
+    scale_down_stabilization_min: int = 5
+    tolerance: float = 0.1
+    min_replicas: int = 1
+    max_replicas: int | None = None
+
+    def replicas(self, demand: np.ndarray, throughput: float, initial: int) -> np.ndarray:
+        """Desired replicas per minute. Each minute reads demand `lag_min`
+        before; a scale-down takes the highest recommendation of the last
+        `scale_down_stabilization_min` minutes; a gap holds the last one."""
+        target = throughput * self.target_utilization
+        current = recommended = max(initial, self.min_replicas)
+        history, desired = [], np.zeros(len(demand), int)
+        for t in range(len(demand)):
+            seen = demand[max(t - self.lag_min, 0)]
+            if not np.isnan(seen):
+                if current and abs(seen / (target * current) - 1) <= self.tolerance:
+                    recommended = current
+                else:
+                    recommended = math.ceil(seen / target)
+                recommended = max(recommended, self.min_replicas)
+                if self.max_replicas is not None:
+                    recommended = min(recommended, self.max_replicas)
+            history.append(recommended)
+            if recommended >= current:
+                current = recommended
+            else:
+                current = min(current, max(history[max(t - self.scale_down_stabilization_min, 0) :]))
+            desired[t] = current
+        return desired
+
+
+def _minutes(seconds: float | None) -> int:
+    return 0 if seconds is None else math.ceil(seconds / 60)
+
+
+class _Fleet:
+    """GPU nodes for one workload's replicas, minute by minute on the
+    recording's grid, from the recorded fleet facts."""
+
+    def __init__(self, w: Workload, seed: int, scale_down_delay_min: int | None):
+        f = w.fleet or {}
+        self.request = (f.get("gpu_request") or {}).get(w.name)
+        self.capacity = f.get("gpu_capacity") or {}
+        claims = [c for c in f.get("nodeclaims", []) if c["lead_time_s"]["Initialized"] is not None]
+        self.leads = [(c["instance_type"], c["lead_time_s"]) for c in claims]
+        starts = f.get("pod_start_s", [])
+        self.starts = [s["seconds"] for s in starts if s["workload"] == w.name] or [
+            s["seconds"] for s in starts
+        ]
+        delays = [
+            c["scale_down_delay_s"] for c in f.get("nodeclaims", []) if c["scale_down_delay_s"] is not None
+        ]
+        self.delay = (
+            scale_down_delay_min
+            if scale_down_delay_min is not None
+            else (_minutes(float(np.median(delays))) if delays else None)
+        )
+        self.missing = [
+            what
+            for what, have in (
+                ("a GPU request", self.request),
+                ("GPU capacity from Node rows", self.capacity),
+                ("NodeClaim lead times", self.leads),
+                ("pod start times", self.starts),
+                ("a node scale-down delay", self.delay is not None),
+            )
+            if not have
+        ]
+        if self.missing:
+            return
+        grid = w.usage.index
+        pools = pd.DataFrame(
+            f.get("nodepools", []),
+            columns=["name", "generation", "weight", "instance_types", "from", "until"],
+        )
+        pools["from"] = pd.to_datetime(pools["from"])
+        self.generations = {n: g.sort_values("from") for n, g in pools.groupby("name")}
+        self.weights = _weights(pools, set(pools.name), grid)
+        gpu_pools = {c["nodepool"] for c in f["nodeclaims"]} - {""}
+        self.preferred = (
+            np.max([self.weights[p] for p in gpu_pools if p in self.weights], axis=0)
+            if gpu_pools & set(self.weights)
+            else np.zeros(len(grid), int)
+        )
+        self.launched_types = {}
+        for c in f["nodeclaims"]:
+            self.launched_types.setdefault(c["nodepool"], set()).add(c["instance_type"])
+        self.refused = {
+            p: w.recorded.filter(like=f"insufficient_capacity/{p}/").sum(axis=1).to_numpy() > 0
+            for p in self.weights
+        }
+        self.rng = np.random.default_rng([seed, zlib.crc32(w.name.encode())])
+        self.grid = grid
+        first = w.nodes[(w.nodes.timestamp == grid[0]) & w.nodes.billed] if w.nodes is not None else None
+        self.initial = [] if first is None else list(first.itertuples())
+
+    def _instance_type(self, pool: str, t: int) -> str | None:
+        """The pool's instance type for a launch: of those the generation in
+        effect allows (or, allowing any, those the pool launched) with room
+        for a replica, the one with the fewest GPUs."""
+        g = self.generations[pool]
+        effect = g[g["from"] <= self.grid[t]]
+        types = (effect.iloc[-1] if not effect.empty else g.iloc[0]).instance_types
+        if types is None:
+            types = sorted(self.launched_types.get(pool, set()) - {""})
+        fits = [(self.capacity[i], i) for i in types if self.capacity.get(i, 0) >= self.request]
+        return min(fits)[1] if fits else None
+
+    def _lead(self, instance_type: str) -> tuple[int, int]:
+        """Minutes from launch to Launched and Initialized, drawn from the
+        recorded NodeClaims of the instance type, or all of them below 5."""
+        mine = [lead for i, lead in self.leads if i == instance_type]
+        pick = mine if len(mine) >= 5 else [lead for _, lead in self.leads]
+        lead = pick[self.rng.integers(len(pick))]
+        return _minutes(lead["Launched"]), _minutes(lead["Initialized"])
+
+    def run(self, desired: np.ndarray, ready0: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """The fleet's minutes in the recording's shape, and its nodes by pool,
+        instance type and minute, billed and serving."""
+        n = len(self.grid)
+        nodes, replicas = [], []
+        for x in self.initial:
+            nodes.append(
+                {
+                    "node": x.node,
+                    "pool": x.nodepool,
+                    "type": x.instance_type,
+                    "capacity_type": x.capacity_type,
+                    "launched": -1,
+                    "ready": 0,
+                    "removed": None,
+                    "used": 0,
+                }
+            )
+        for i in range(ready0):
+            replicas.append({"node": None, "bound": False, "serving": None, "order": i})
+        ready, pending, fallback, launches = (np.zeros(n, int) for _ in range(4))
+        refused, billed = {}, {}
+        order = len(replicas)
+
+        def weight(node, t):
+            return self.weights[node["pool"]][t] if node["pool"] in self.weights else 0
+
+        def place(r, node):
+            r["node"] = node
+            node["used"] += self.request
+
+        def bind(t):
+            for r in replicas:
+                if r["node"] is not None and not r["bound"] and r["node"]["ready"] <= t:
+                    r["bound"], r["serving"] = (
+                        True,
+                        t + _minutes(self.starts[self.rng.integers(len(self.starts))]),
+                    )
+
+        bind(0)  # the recorded replicas start on the recorded nodes
+        for r in replicas:
+            free = [x for x in nodes if self.capacity.get(x["type"], 0) - x["used"] >= self.request]
+            if free:
+                place(r, max(free, key=lambda x: weight(x, 0)))
+                r["bound"], r["serving"] = True, 0
+        for t in range(n):
+            surplus = len(replicas) - desired[t]
+            if surplus > 0:
+
+                def stage(r):
+                    state = 0 if r["node"] is None else 1 if not r["bound"] else 2 if r["serving"] > t else 3
+                    return state, weight(r["node"], t) if r["node"] else 0, -r["order"]
+
+                for r in sorted(replicas, key=stage)[:surplus]:
+                    if r["node"] is not None:
+                        r["node"]["used"] -= self.request
+                    replicas.remove(r)
+            for _ in range(-surplus):
+                replicas.append({"node": None, "bound": False, "serving": None, "order": order})
+                order += 1
+            for r in (r for r in replicas if r["node"] is None):
+                free = [
+                    x
+                    for x in nodes
+                    if x["removed"] is None and self.capacity.get(x["type"], 0) - x["used"] >= self.request
+                ]
+                if free:
+                    place(r, min(free, key=lambda x: (x["ready"] > t, -weight(x, t))))
+            unplaced = [r for r in replicas if r["node"] is None]
+            pools = sorted(self.weights, key=lambda p: (-self.weights[p][t], p))
+            for pool in pools if unplaced else ():
+                itype = self._instance_type(pool, t)
+                if itype is None:
+                    continue
+                if self.refused[pool][t]:
+                    refused.setdefault(f"insufficient_capacity/{pool}/{itype}", np.zeros(n, int))[t] = 1
+                    continue
+                per_node = self.capacity[itype] // self.request
+                for k in range(0, len(unplaced), per_node):
+                    launched, initialized = self._lead(itype)
+                    node = {
+                        "node": f"simulated-{len(nodes) - len(self.initial) + 1}",
+                        "capacity_type": "on-demand",
+                        "pool": pool,
+                        "type": itype,
+                        "launched": t + launched,
+                        "ready": t + initialized,
+                        "removed": None,
+                        "used": 0,
+                    }
+                    nodes.append(node)
+                    for r in unplaced[k : k + per_node]:
+                        place(r, node)
+                break
+            bind(t)
+            for x in nodes:
+                if x["removed"] is not None:
+                    continue
+                if x["used"]:
+                    x.pop("empty", None)
+                    continue
+                x.setdefault("empty", t)
+                if t >= x["empty"] + self.delay:
+                    x["removed"] = t
+            for r in replicas:
+                if r["serving"] is not None and r["serving"] <= t:
+                    ready[t] += 1
+                    fallback[t] += weight(r["node"], t) < self.preferred[t]
+                    r["node"].setdefault("serving", set()).add(t)
+                pending[t] += not r["bound"]
+            for x in nodes:
+                if x["launched"] <= t and (x["removed"] is None or t < x["removed"]):
+                    billed.setdefault((x["pool"], x["type"]), np.zeros(n, int))[t] += 1
+                    x.setdefault("billed", set()).add(t)
+                launches[t] += x["launched"] == t
+        ran = pd.DataFrame(
+            {
+                "ready_replicas": ready,
+                "pending_replicas": pending,
+                "fallback_replicas": fallback,
+                "node_launches": launches,
+                **{f"gpu_nodes/{p}/{i}": v for (p, i), v in billed.items()},
+                **refused,
+            },
+            index=self.grid,
+        )
+        table = []
+        for x in nodes:
+            billed_at, serving_at = x.get("billed", set()), x.get("serving", set())
+            minutes = sorted(billed_at | serving_at)
+            table.append(
+                pd.DataFrame(
+                    {
+                        "timestamp": self.grid[minutes],
+                        "node": x["node"],
+                        "nodepool": x["pool"],
+                        "instance_type": x["type"],
+                        "capacity_type": x["capacity_type"],
+                        "billed": [m in billed_at for m in minutes],
+                        "serving": [m in serving_at for m in minutes],
+                    }
+                )
+            )
+        table = pd.concat(table, ignore_index=True) if table else pd.DataFrame(columns=NODE_COLUMNS)
+        return ran, table[NODE_COLUMNS]
+
+
+def compare(
+    w: Workload,
+    out: Path,
+    gpu_prices: str | None = None,
+    policies: list[str] = ("replicas_as_recorded",),
+    seed: int = 0,
+    per_replica_throughput: float | None = None,
+    per_replica_throughput_file: str | None = None,
+    node_scale_down_delay_min: int | None = None,
+    hpa: dict | None = None,
+    **_,
+) -> list[dict]:
+    """replicas_as_recorded, and with `policies` asking for it hpa_inference
+    on a fleet simulated from the recording, when the recording has what the
+    simulator needs. The simulated
+    nodes are written to OUT/nodes/<workload>.parquet, a row per node and
+    minute billed or serving, as extraction writes the recorded ones."""
+    price = prices(gpu_prices)
+    throughput = _throughput(w, per_replica_throughput, per_replica_throughput_file)
+    recorded_nodes = w.nodes if w.nodes is not None else pd.DataFrame(columns=NODE_COLUMNS)
+    fleet = _Fleet(w, seed, node_scale_down_delay_min)
+    if "hpa_inference" not in policies or fleet.missing:
+        return [_scores(w, "replicas_as_recorded", w.recorded, recorded_nodes, throughput, price)]
+    sampled = w.usage.demand.notna().to_numpy()
+    extra = {
+        "queue_ms_per_request": w.recorded.queue_us[sampled].sum() / w.recorded.requests[sampled].sum() / 1000
+    }
+    start = w.recorded.iloc[0]
+    ready0 = int(start.ready_replicas)
+    desired = HPA(**(hpa or {})).replicas(
+        w.usage.demand.to_numpy(dtype=float), throughput, ready0 + int(start.pending_replicas)
+    )
+    ran, nodes = fleet.run(desired, ready0)
+    (out / "nodes").mkdir(exist_ok=True)
+    nodes.assign(workload=w.name, policy="hpa_inference")[["workload", "policy", *NODE_COLUMNS]].to_parquet(
+        out / "nodes" / f"{w.name.replace('/', '__')}.parquet", index=False
+    )
+    return [
+        _scores(w, "replicas_as_recorded", w.recorded, recorded_nodes, throughput, price, **extra),
+        _scores(w, "hpa_inference", ran, nodes, throughput, price, **extra),
+    ]
 
 
 def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
@@ -797,6 +1152,16 @@ def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
     text += f"\n{df.workload.nunique()} workloads scored (all days), {len(skipped)} skipped.\n"
     nodes = int(df.drop_duplicates("workload").spot_or_reserved_nodes.sum())
     text += f"{nodes} spot or reserved GPU nodes priced on-demand.\n"
+    asked = getattr(args, "policies", ())  # as typed, or as compare.json keeps it
+    asked = [p.strip() for p in asked.split(",")] if isinstance(asked, str) else asked
+    simulated = [p for p in asked if p != "replicas_as_recorded"]
+    for p in simulated:
+        missing = df.workload.nunique() - df[df.policy == p].workload.nunique()
+        if missing:
+            text += (
+                f"{p} not simulated for {missing} workloads without a recorded GPU fleet (GPU request, "
+                "Node capacity, NodeClaim lead times, pod start times and node scale-down delay).\n"
+            )
     return text
 
 
@@ -836,6 +1201,69 @@ def add_commands(sub) -> None:
     e.set_defaults(fn=cmd_extract_gpu_collector)
 
 
+POLICIES = ("replicas_as_recorded", "hpa_inference")
+HPA_FLAGS = {
+    "target_utilization": (float, "Target inference rate per replica, a share of the per-replica throughput"),
+    "lag_min": (int, "Minutes between demand and the metric the scaler reads"),
+    "scale_down_stabilization_min": (int, "Minutes of recommendations a scale-down takes the highest of"),
+    "tolerance": (float, "Ratio to target within which replicas don't change"),
+    "min_replicas": (int, "Fewest replicas"),
+    "max_replicas": (int, "Most replicas (default: no limit)"),
+}
+
+
+def add_arguments(command: str, p) -> None:
+    if command != "compare":
+        return
+    g = p.add_argument_group("GPU sources")
+    g.add_argument(
+        "--policies",
+        default="replicas_as_recorded",
+        help=f"Comma-separated, of {', '.join(POLICIES)}; simulated policies need the recorded GPU fleet",
+    )
+    g.add_argument("--seed", type=int, default=0, help="Seed of the simulated lead-time and pod-start draws")
+    g.add_argument(
+        "--per-replica-throughput",
+        type=float,
+        help="Inferences a second one replica serves (default: estimated per workload from the recording)",
+    )
+    g.add_argument(
+        "--per-replica-throughput-file",
+        type=Path,
+        help="CSV of workload,per_replica_throughput; a workload in it takes its value over the others",
+    )
+    g.add_argument(
+        "--node-scale-down-delay-min",
+        type=int,
+        help="Minutes an empty GPU node is kept (Karpenter consolidateAfter; default: the recorded median)",
+    )
+    for knob, (kind, text) in HPA_FLAGS.items():
+        default = getattr(HPA, knob)
+        g.add_argument(
+            f"--hpa-{knob.replace('_', '-')}",
+            type=kind,
+            default=default,
+            help=f"hpa_inference: {text}" + (f" (default {default:g})" if default is not None else ""),
+        )
+
+
+def options(command: str, args) -> dict:
+    if command != "compare":
+        return {}
+    given = args.per_replica_throughput_file
+    policies = [p.strip() for p in args.policies.split(",") if p.strip()]
+    if unknown := sorted(set(policies) - set(POLICIES)):
+        raise SystemExit(f"unknown GPU policy {', '.join(unknown)}; one of {', '.join(POLICIES)}")
+    return {
+        "policies": policies,
+        "seed": args.seed,
+        "per_replica_throughput": args.per_replica_throughput,
+        "per_replica_throughput_file": str(given.expanduser().resolve()) if given else None,
+        "node_scale_down_delay_min": args.node_scale_down_delay_min,
+        "hpa": {knob: getattr(args, f"hpa_{knob}") for knob in HPA_FLAGS},
+    }
+
+
 TYPE = WorkloadType(
     name="gpu",
     metrics=("demand",),
@@ -844,4 +1272,6 @@ TYPE = WorkloadType(
     comparisons={"compare": compare},
     summaries={"compare": compare_summary},
     add_commands=add_commands,
+    add_arguments=add_arguments,
+    options=options,
 )
