@@ -1343,3 +1343,300 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
     assert "# Benchmark: gpu-collector, GPU" in md
     assert "| replicas_as_recorded | 2 | 3.7% | 20.0% | 1.02 |" in md
     assert "2 workloads scored (all days), 0 skipped." in md
+
+
+# --- GPU collector exports as the api-server writes them ----------------------
+
+
+def _zipped(bundle):
+    """The bundle as the api-server streams it: a zip with manifest.json and
+    gpu/ at its root."""
+    import zipfile
+
+    path = bundle.with_suffix(".zip")
+    with zipfile.ZipFile(path, "w") as z:
+        for f in sorted(bundle.rglob("*")):
+            if f.is_file():
+                z.write(f, f.relative_to(bundle).as_posix())
+    return path
+
+
+def test_extract_gpu_collector_reads_a_zip_as_its_unpacked_directory(tmp_path):
+    bundle = _rollout_bundle(tmp_path / "bundle")
+    from_dir = _extract_gpu(tmp_path / "dir", bundle)
+    from_zip = _extract_gpu(tmp_path / "zip", _zipped(bundle))
+    for a, b in zip(from_dir, from_zip):
+        pd.testing.assert_frame_equal(pd.read_parquet(a), pd.read_parquet(b))
+
+
+def _manifest(bundle, **options):
+    """Rewrite the bundle's manifest.json options."""
+    m = json.loads((bundle / "manifest.json").read_text())
+    m["options"] |= options
+    (bundle / "manifest.json").write_text(json.dumps(m))
+    return bundle
+
+
+def _database_unreadable(path):
+    bundle = _rollout_bundle(path)
+    for f in (bundle / "gpu").iterdir():
+        f.unlink()
+    (bundle / "gpu" / "error.txt").write_text("Error: connection refused")
+    return bundle
+
+
+def _collection_off(path):
+    bundle = _rollout_bundle(path)
+    for f in (bundle / "gpu").iterdir():
+        f.unlink()
+    (bundle / "gpu").rmdir()
+    return bundle
+
+
+def _cut_off(path):
+    """An export that stopped before its last file, manifest.json."""
+    bundle = _rollout_bundle(path)
+    (bundle / "manifest.json").unlink()
+    return bundle
+
+
+def _table_cut_off(path):
+    bundle = _rollout_bundle(path)
+    m = json.loads((bundle / "manifest.json").read_text())
+    m["files"] = [
+        {
+            "name": "gpu/gpu_triton_samples.jsonl",
+            "bytes": 10,
+            "status": "error",
+            "error": "canceling statement",
+        }
+    ]
+    (bundle / "manifest.json").write_text(json.dumps(m))
+    return bundle
+
+
+def _without_metrics_over_two_hours(path):
+    return _manifest(_rollout_bundle(path), includeMetrics=False)
+
+
+@pytest.mark.parametrize(
+    "bundle, reason",
+    [
+        (_database_unreadable, "the GPU database could not be read"),
+        (_collection_off, "no gpu/ directory: GPU collection was off or never ran"),
+        (_without_metrics_over_two_hours, "exported without include-metrics"),
+        (_cut_off, "no manifest.json: the export did not finish"),
+        (_table_cut_off, "gpu/gpu_triton_samples.jsonl did not export: canceling statement"),
+    ],
+)
+def test_extract_gpu_collector_refuses_an_export_it_cannot_trust(tmp_path, bundle, reason):
+    with pytest.raises(SystemExit, match=reason):
+        _extract_gpu(tmp_path, bundle(tmp_path / "bundle"))
+    assert not (tmp_path / "data").exists()
+
+
+def test_extract_gpu_collector_reads_an_hour_exported_without_include_metrics(tmp_path):
+    bundle = _manifest(_rollout_bundle(tmp_path / "bundle"), includeMetrics=False, start=_at(60))
+    table, _ = _extract_gpu(tmp_path, bundle)
+    assert len(pd.read_parquet(table)) == 2
+
+
+def _counting(rows, column, per_interval, start=0.0):
+    """Set a cumulative Triton counter on one series' rows (as _triton writes
+    them) from what it adds in each interval."""
+    total = start
+    for row, add in zip(rows, [0.0, *per_interval]):
+        total += add
+        row[column] = total
+    return rows
+
+
+def _restarted(rows, at):
+    """The series' counters as a pod restart at row `at` leaves them: every
+    counter starts again from zero."""
+    counters = ["inference_count", "exec_count", "request_success", "request_failure", "queue_duration_us"]
+    before = {c: rows[at - 1][c] for c in counters}
+    for row in rows[at:]:
+        for c in counters:
+            row[c] -= before[c]
+    return rows
+
+
+def _restart_bundle(path):
+    """One pod serving 10 inferences a second for 40 minutes, with 2 failed
+    requests in each 5-minute interval; it restarts after 20 minutes."""
+    triton = _counting(_triton("triton-0", [10] * 8, start=0), "request_failure", [2] * 8, start=7)
+    transitions = _pod("triton-0", "StatefulSet/triton", created=0, scheduled=0, ready=[(0, "True")])
+    return _gpu_bundle(path, transitions, _restarted(triton, at=5), minutes=40)
+
+
+def test_a_triton_counter_reset_is_neither_negative_nor_dropped_demand(tmp_path):
+    table, usage = _extract_gpu(tmp_path, _restart_bundle(tmp_path / "bundle"))
+    u = pd.read_parquet(usage)
+    assert u.demand.tolist() == [10.0] * 40
+    assert u.recorded_request_failures.tolist() == pytest.approx([0.4] * 40)
+    assert pd.read_parquet(table).recorded_failures.tolist() == pytest.approx([16.0])
+
+
+def _runs(minutes, errored=(), missing=(), paused=(), every=5):
+    """gpu_collection_runs of a collector passing every `every` minutes:
+    `errored` and `missing` are (source, minute) pairs, `paused` the minutes
+    of passes over the storage cap, which record DCGM and Triton as paused."""
+    rows = []
+    for m in range(0, minutes + 1, every):
+        for source in ("storage", "dcgm", "triton", "inventory", "timeline"):
+            if (source, m) in missing:
+                continue
+            detail = ""
+            if m in paused and source in ("storage", "dcgm", "triton", "timeline"):
+                detail = "paused: 2100 MB of 2048 MB" if source == "storage" else "paused: storage cap"
+            rows.append(
+                {
+                    "id": len(rows) + 1,
+                    "source": source,
+                    "pod_name": "thoras-gpu-collector-0",
+                    "started_at": _at(m + 0.02),
+                    "finished_at": _at(m + 0.03),
+                    "rows_written": 0,
+                    "detail": detail,
+                    "error": "Prometheus query timed out" if (source, m) in errored else "",
+                }
+            )
+    return rows
+
+
+def _with_runs(bundle, runs):
+    (bundle / "gpu" / "gpu_collection_runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in runs))
+    return bundle
+
+
+def _gap_bundle(path):
+    """Six hours of one pod at 10 inferences a second. The Triton pass at
+    minute 30 errors, the DCGM pass at 60 is missing and the pass at 90 finds
+    the store over its cap, so the Triton samples of 30 and 90 are absent."""
+    triton = [r for r in _triton("triton-0", [10] * 72, start=0) if r["time"] not in (_at(30), _at(90))]
+    transitions = _pod("triton-0", "StatefulSet/triton", created=0, scheduled=0, ready=[(0, "True")])
+    runs = _runs(360, errored={("triton", 30)}, missing={("dcgm", 60)}, paused={90})
+    return _with_runs(_gpu_bundle(path, transitions, triton, minutes=360), runs)
+
+
+def test_collection_gaps_and_storage_pauses_are_gaps_not_zero_demand(tmp_path):
+    table, usage = _extract_gpu(tmp_path, _gap_bundle(tmp_path / "bundle"))
+    demand = pd.read_parquet(usage).demand
+    gaps = [*range(25, 30), *range(55, 60), *range(85, 90)]
+    assert demand.isna().to_numpy().nonzero()[0].tolist() == gaps
+    assert demand.drop(gaps).tolist() == [10.0] * 345
+    assert pd.read_parquet(table).gap_pct.tolist() == pytest.approx([15 / 360])
+
+    out = tmp_path / "run"
+    _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1")
+    row = pd.read_csv(out / "compare.csv").iloc[0]
+    assert (row.unmet_demand_pct, row.avg_replicas) == (0.0, 1.0)
+
+
+def _queueing_bundle(path):
+    """One pod at 10 inferences a second for an hour whose requests wait 1 ms
+    in the queue, then 50, 120, 250 and 400 ms in minutes 30 to 49."""
+    queue_ms = [1] * 6 + [50, 120, 250, 400] + [1] * 2
+    triton = _counting(
+        _triton("triton-0", [10] * 12, start=0), "queue_duration_us", [q * 1000 * 3000 for q in queue_ms]
+    )
+    transitions = _pod("triton-0", "StatefulSet/triton", created=0, scheduled=0, ready=[(0, "True")])
+    return _gpu_bundle(path, transitions, triton, minutes=60)
+
+
+def test_rising_queue_time_flags_underprovisioned_minutes(tmp_path):
+    bundle = _queueing_bundle(tmp_path / "bundle")
+    table, usage = _extract_gpu(tmp_path / "default", bundle)
+    assert pd.read_parquet(table).underprovisioned_min.tolist() == [15]
+    flagged = pd.read_parquet(usage).underprovisioned
+    assert flagged.to_numpy().nonzero()[0].tolist() == list(range(35, 50))
+
+    data = tmp_path / "strict" / "data"
+    _cli(
+        "extract-gpu-collector",
+        "--bundle",
+        str(bundle),
+        "--cluster",
+        "dev",
+        "--out",
+        str(data),
+        "--underprovisioned-queue-ms",
+        "200",
+    )
+    assert pd.read_parquet(data / "workloads" / "gpu-collector.parquet").underprovisioned_min.tolist() == [10]
+
+
+def _mig(rows):
+    """A pod's rows asking for a MIG slice rather than nvidia.com/gpu."""
+    for r in rows:
+        r["attributes"] = {k: v for k, v in r["attributes"].items() if not k.startswith("request/")}
+        r["attributes"]["request/nvidia.com/mig-1g.5gb"] = "1"
+    return rows
+
+
+def _skips_bundle(path):
+    """Ten hours, with the Triton passes of minutes 55 to 70 errored: a
+    statefulset served throughout, one served for 200 minutes (10% in the gap)
+    and one for 100; a vLLM pod with no Triton samples; a pod asking for a MIG
+    slice; and a pod with samples but no transition rows in the range."""
+
+    def served(pod, minutes):
+        return _triton(pod, [3] * (minutes // 5), start=0)
+
+    def running(pod, owner):
+        return _pod(pod, owner, created=0, scheduled=0, ready=[(0, "True")])
+
+    transitions = [
+        *running("embed-0", "StatefulSet/embed"),
+        *running("gappy-0", "StatefulSet/gappy"),
+        *running("short-0", "StatefulSet/short"),
+        *running("vllm-0", "StatefulSet/vllm"),
+        *_mig(running("mig-0", "StatefulSet/mig")),
+    ]
+    triton = [
+        *served("embed-0", 600),
+        *served("gappy-0", 200),
+        *served("short-0", 100),
+        *served("mig-0", 600),
+        *served("orphan-0", 600),
+    ]
+    errored = {("triton", m) for m in (55, 60, 65, 70)}
+    triton = [r for r in triton if r["time"] not in {_at(m) for _, m in errored}]
+    return _with_runs(_gpu_bundle(path, transitions, triton, minutes=600), _runs(600, errored=errored))
+
+
+def test_extract_gpu_collector_lists_what_it_leaves_out_and_why(tmp_path, capsys):
+    data = tmp_path / "data"
+    bundle = _skips_bundle(tmp_path / "bundle")
+    _cli(
+        "extract-gpu-collector",
+        "--bundle",
+        str(bundle),
+        "--cluster",
+        "dev",
+        "--out",
+        str(data),
+        "--min-days",
+        "0.1",
+    )
+    assert pd.read_parquet(data / "workloads" / "gpu-collector.parquet").workload.tolist() == [
+        "dev/ml/statefulset/embed"
+    ]
+    skipped = pd.read_csv(data / "skipped" / "gpu-collector.csv")
+    assert skipped.values.tolist() == [
+        ["dev/ml/pod/orphan-0", "no owner in export range"],
+        ["dev/ml/statefulset/gappy", "10% of its window in collection gaps"],
+        ["dev/ml/statefulset/mig", "no GPU request"],
+        ["dev/ml/statefulset/short", "under 0.1d of samples"],
+        ["dev/ml/statefulset/vllm", "no Triton samples"],
+    ]
+    assert "dev/ml/statefulset/vllm: skipped (no Triton samples)" in capsys.readouterr().out
+
+
+def test_extract_gpu_collector_with_no_triton_writes_nothing(tmp_path, capsys):
+    transitions = _pod("vllm-0", "StatefulSet/vllm", created=0, scheduled=0, ready=[(0, "True")])
+    with pytest.raises(SystemExit, match="no workload could be read"):
+        _extract_gpu(tmp_path, _gpu_bundle(tmp_path / "bundle", transitions, []))
+    assert "dev/ml/statefulset/vllm: skipped (no Triton samples)" in capsys.readouterr().out
+    assert not (tmp_path / "data").exists()
