@@ -1124,3 +1124,222 @@ def test_scenarios_and_cpu_comparisons_are_refused_for_other_workload_types(tmp_
     with pytest.raises(SystemExit, match="cost-curve is not available for toy workloads"):
         _cli("cost-curve", "--data", toy_source, "--out", out, "--workers", "1")
     assert not (tmp_path / "run").exists()
+
+
+# --- GPU collector exports ----------------------------------------------------
+#
+# A diagnostics export bundle as the api-server writes it: manifest.json and
+# one gpu/<table>.jsonl per gpu_* table, each line a row keyed by column name,
+# timestamps as PostgreSQL's to_jsonb writes them.
+
+_T0 = pd.Timestamp("2026-12-01T00:00:00Z")
+
+
+def _at(minute) -> str:
+    return (_T0 + pd.Timedelta(minute, "min")).isoformat()
+
+
+def _pod(
+    name, owner, gpus=1, node="gpu-node-1", created=None, scheduled=None, ready=(), deleting=None, ns="ml"
+):
+    """gpu_object_transitions rows of one GPU pod. `owner` is its controller,
+    on every row; labels only on its created row. `ready` is (minute, status)
+    pairs of its Ready condition. A pod created before the export has no
+    created row."""
+    uid = f"uid-{name}"
+    attrs = {"node_name": node, "request/nvidia.com/gpu": str(gpus), "owner": owner}
+
+    def row(transition, minute, condition_type="", status=""):
+        a = attrs | ({"label/app": owner.split("/")[1]} if transition == "created" else {})
+        return {
+            "object_kind": "Pod",
+            "object_uid": uid,
+            "object_name": name,
+            "namespace": ns,
+            "transition": transition,
+            "condition_type": condition_type,
+            "status": status,
+            "reason": "",
+            "message": "",
+            "transitioned_at": _at(minute),
+            "observed_at": _at(minute),
+            "attributes": a,
+        }
+
+    rows = [row("created", created)] if created is not None else []
+    if scheduled is not None:
+        rows.append(row("condition", scheduled, "PodScheduled", "True"))
+    rows += [row("condition", m, "Ready", s) for m, s in ready]
+    if deleting is not None:
+        rows += [row("deleting", deleting), row("deleted", deleting + 1)]
+    return rows
+
+
+def _triton(pod, per_sec, start, model="densenet", ns="ml", every=5):
+    """gpu_triton_samples rows of one pod and model: cumulative counters
+    stamped every `every` minutes from `start`, the inference rate over each
+    interval given per second in `per_sec`."""
+    count, rows = 1000.0, []
+    for i, rate in enumerate([None, *per_sec]):
+        count += 0 if rate is None else rate * every * 60
+        rows.append(
+            {
+                "time": _at(start + i * every),
+                "namespace": ns,
+                "pod": pod,
+                "instance": "10.0.0.5:8002",
+                "model": model,
+                "version": "1",
+                "inference_count": count,
+                "exec_count": count,
+                "request_success": count,
+                "request_failure": 0.0,
+                "queue_duration_us": 0.0,
+                "request_duration_us": 0.0,
+            }
+        )
+    return rows
+
+
+def _gpu_bundle(path, transitions, triton, minutes=120):
+    """An unpacked diagnostics export with GPU collection on."""
+    (path / "gpu").mkdir(parents=True)
+    options = {
+        "start": _at(0),
+        "end": _at(minutes),
+        "suggestionsStart": _at(0),
+        "includePodLogs": False,
+        "includeMetrics": True,
+    }
+    (path / "manifest.json").write_text(json.dumps({"manifestVersion": 1, "options": options}))
+    tables = {
+        "gpu_nodes": [],
+        "gpu_nodepools": [],
+        "gpu_object_transitions": sorted(transitions, key=lambda r: r["transitioned_at"]),
+        "gpu_k8s_events": [],
+        "gpu_collection_runs": [],
+        "gpu_dcgm_samples": [],
+        "gpu_triton_samples": sorted(triton, key=lambda r: r["time"]),
+    }
+    for table, rows in tables.items():
+        (path / "gpu" / f"{table}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+def _rollout_bundle(path):
+    """A deployment rolled out over two ReplicaSets, one pod each, and a
+    one-pod statefulset serving two models. The deployment serves 10
+    inferences a second per pod, 30 in minutes 95 to 99."""
+    old, new = "triton-7d9f8c6b5-x2k4p", "triton-5c4b2d8f7-q9w7z"
+    transitions = [
+        *_pod(old, "ReplicaSet/triton-7d9f8c6b5", created=0, scheduled=0, ready=[(0, "True")], deleting=30),
+        *_pod(new, "ReplicaSet/triton-5c4b2d8f7", created=20, scheduled=21, ready=[(25, "True")]),
+        *_pod("embed-0", "StatefulSet/embed", created=0, scheduled=0, ready=[(0, "True")]),
+    ]
+    triton = [
+        *_triton(old, [10] * 6, start=0),
+        *_triton(new, [10] * 14 + [30] + [10] * 4, start=25),
+        *_triton("embed-0", [1] * 24, start=0, model="embed"),
+        *_triton("embed-0", [1] * 24, start=0, model="rerank"),
+    ]
+    return _gpu_bundle(path, transitions, triton)
+
+
+def _extract_gpu(tmp_path, bundle):
+    data = tmp_path / "data"
+    _cli("extract-gpu-collector", "--bundle", str(bundle), "--cluster", "dev", "--out", str(data))
+    return data / "workloads" / "gpu-collector.parquet", data / "usage" / "gpu-collector.parquet"
+
+
+def test_extract_gpu_collector_writes_one_gpu_workload_per_inference_service(tmp_path):
+    table, _ = _extract_gpu(tmp_path, _rollout_bundle(tmp_path / "bundle"))
+    t = pd.read_parquet(table)
+    assert sorted(t.workload) == ["dev/ml/deployment/triton", "dev/ml/statefulset/embed"]
+    assert set(t.workload_type) == {"gpu"}
+
+
+def test_extract_gpu_collector_keeps_the_inference_rate_and_replicas_per_minute(tmp_path):
+    table, usage = _extract_gpu(tmp_path, _rollout_bundle(tmp_path / "bundle"))
+    assert pd.read_parquet(table).set_index("workload").resolution_min.to_dict() == {
+        "dev/ml/deployment/triton": 5,
+        "dev/ml/statefulset/embed": 5,
+    }
+    u = pd.read_parquet(usage)
+    triton = u[u.workload == "dev/ml/deployment/triton"]
+    assert triton.timestamp.tolist() == list(pd.date_range(_T0, periods=120, freq="1min"))
+    assert triton.demand.tolist() == [10.0] * 25 + [20.0] * 5 + [10.0] * 65 + [30.0] * 5 + [10.0] * 20
+    assert triton.recorded_ready_replicas.tolist() == [1] * 25 + [2] * 5 + [1] * 90
+    assert triton.recorded_pending_replicas.tolist() == [0] * 20 + [1] + [0] * 99
+    embed = u[u.workload == "dev/ml/statefulset/embed"]
+    assert embed.demand.tolist() == [2.0] * 120
+    assert embed.recorded_ready_replicas.tolist() == [1] * 120
+
+
+def _running_before_export_bundle(path):
+    """A statefulset pod created before the export's range, so it has no
+    created row: it turns unready in minutes 40 to 44 and is deleted at 100."""
+    transitions = _pod("embed-0", "StatefulSet/embed", ready=[(40, "False"), (45, "True")], deleting=100)
+    return _gpu_bundle(path, transitions, _triton("embed-0", [4] * 20, start=0, model="embed"))
+
+
+def test_a_pod_created_before_the_export_lands_in_its_workload(tmp_path):
+    table, usage = _extract_gpu(tmp_path, _running_before_export_bundle(tmp_path / "bundle"))
+    assert pd.read_parquet(table).workload.tolist() == ["dev/ml/statefulset/embed"]
+    u = pd.read_parquet(usage)
+    assert u.demand.tolist() == [4.0] * 100
+    assert u.recorded_ready_replicas.tolist() == [1] * 40 + [0] * 5 + [1] * 55
+    assert u.recorded_pending_replicas.tolist() == [0] * 100
+
+
+def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
+    _, usage = _extract_gpu(tmp_path, _rollout_bundle(tmp_path / "bundle"))
+    out = tmp_path / "run"
+    _cli("compare", "--data", str(usage), "--out", str(out), "--workers", "1")
+    assert sorted(p.name for p in out.iterdir()) == [
+        "compare.csv",
+        "compare.json",
+        "compare.md",
+        "compare_skipped.csv",
+    ]
+    assert pd.read_csv(out / "compare_skipped.csv").empty
+    assert json.loads((out / "compare.json").read_text())["source"] == str(usage.resolve())
+
+    rows = pd.read_csv(out / "compare.csv")
+    assert rows.columns.tolist() == [
+        "workload",
+        "policy",
+        "days",
+        "per_replica_throughput",
+        "unmet_demand_pct",
+        "unmet_demand_at_peak_pct",
+        "avg_replicas",
+    ]
+    by = rows.set_index("workload")
+    # 10 inferences a second per ready pod in all but 5 of 120 minutes. In
+    # minutes 95 to 99 one pod is asked for 30, so 20 of the 30 go unmet, 100
+    # of the 1350 inferences a second-minute over the run, and 100 of the 250
+    # in the peak minutes (demand at or above its 95th percentile, 20).
+    assert by.loc["dev/ml/deployment/triton"].to_dict() == pytest.approx(
+        {
+            "policy": "replicas_as_recorded",
+            "days": 120 / 1440,
+            "per_replica_throughput": 10.0,
+            "unmet_demand_pct": 100 / 1350,
+            "unmet_demand_at_peak_pct": 100 / 250,
+            "avg_replicas": 125 / 120,
+        }
+    )
+    assert by.loc["dev/ml/statefulset/embed"].to_dict() == pytest.approx(
+        {
+            "policy": "replicas_as_recorded",
+            "days": 120 / 1440,
+            "per_replica_throughput": 2.0,
+            "unmet_demand_pct": 0.0,
+            "unmet_demand_at_peak_pct": 0.0,
+            "avg_replicas": 1.0,
+        }
+    )
+    md = (out / "compare.md").read_text()
+    assert "# Benchmark: gpu-collector, GPU" in md
+    assert "| replicas_as_recorded | 2 | 3.7% | 20.0% | 1.02 |" in md
+    assert "2 workloads scored (all days), 0 skipped." in md

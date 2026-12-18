@@ -44,7 +44,7 @@ class WorkloadType:
 
 
 # name -> "module:attribute" of its WorkloadType, imported when first used
-TYPES = {"cpu": f"{__package__}.cpu:TYPE"}
+TYPES = {"cpu": f"{__package__}.cpu:TYPE", "gpu": f"{__package__}.gpu:TYPE"}
 
 
 def get(name: str) -> WorkloadType:

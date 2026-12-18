@@ -20,6 +20,7 @@ B="uv run python -m autoscaling_benchmark"
 $B extract-alibaba     --trace-dir ~/alibaba-trace-v2018 --out data/alibaba-2018 --apps 40
 $B extract-google-2019 --trace-dir traces/google-2019 --out data/google-2019   # see traces/google-2019
 $B extract-savings-preview --file savings-preview.otlp.json --out data/my-cluster  # see Your own cluster
+$B extract-gpu-collector --bundle diagnostics/ --cluster my-cluster --out data/my-gpu-cluster  # GPU inference
 
 # 2. Thoras forecasts from the dataset
 $B unpack-forecasts DATASET/forecasts/alibaba-2018/growth.parquet --out DIR
