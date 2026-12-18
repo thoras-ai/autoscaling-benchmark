@@ -1315,6 +1315,12 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
         "unmet_demand_pct",
         "unmet_demand_at_peak_pct",
         "avg_replicas",
+        "short_of_capacity_min",
+        "insufficient_capacity_min",
+        "fallback_min",
+        "node_launches",
+        "avg_gpu_nodes",
+        "recorded_failures",
     ]
     by = rows.set_index("workload")
     # 10 inferences a second per ready pod in all but 5 of 120 minutes. In
@@ -1329,6 +1335,12 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "unmet_demand_pct": 100 / 1350,
             "unmet_demand_at_peak_pct": 100 / 250,
             "avg_replicas": 125 / 120,
+            "short_of_capacity_min": 1,
+            "insufficient_capacity_min": 0,
+            "fallback_min": 0,
+            "node_launches": 0,
+            "avg_gpu_nodes": 0.0,
+            "recorded_failures": 0.0,
         }
     )
     assert by.loc["dev/ml/statefulset/embed"].to_dict() == pytest.approx(
@@ -1339,6 +1351,12 @@ def test_compare_scores_replicas_as_recorded_on_a_gpu_source(tmp_path):
             "unmet_demand_pct": 0.0,
             "unmet_demand_at_peak_pct": 0.0,
             "avg_replicas": 1.0,
+            "short_of_capacity_min": 0,
+            "insufficient_capacity_min": 0,
+            "fallback_min": 0,
+            "node_launches": 0,
+            "avg_gpu_nodes": 0.0,
+            "recorded_failures": 0.0,
         }
     )
     md = (out / "compare.md").read_text()

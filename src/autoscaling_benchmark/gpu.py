@@ -59,11 +59,11 @@ percentile of the recorded inference rate per ready replica; demand above
 ready replicas times that throughput is unmet. Scores are shares of demand
 left unmet over all minutes (`unmet_demand_pct`) and over the minutes at or
 above the workload's 95th percentile of demand (`unmet_demand_at_peak_pct`),
-and the average ready replicas. On a source that recorded GPU NodeClaims it
-also scores minutes with replicas pending (`short_of_capacity_min`), those
+and the average ready replicas. It also scores minutes with replicas pending (`short_of_capacity_min`), those
 while a launch was refused for capacity (`insufficient_capacity_min`),
 minutes with a replica on fallback (`fallback_min`), `node_launches`,
-`avg_gpu_nodes` billed and the `recorded_failures`.
+`avg_gpu_nodes` billed and the `recorded_failures`; the node scores are 0
+on a source that recorded no GPU NodeClaims.
 """
 
 from __future__ import annotations
@@ -489,19 +489,17 @@ def compare(w: Workload, out: Path, **_) -> list[dict]:
         "unmet_demand_at_peak_pct": unmet[peak].sum() / demand[peak].sum(),
         "avg_replicas": ready.mean(),
     }
-    if w.fleet and w.fleet["nodeclaims"]:
-        r = w.recorded
-        pending = r.pending_replicas.to_numpy() > 0
-        refused = r.filter(like="insufficient_capacity/").sum(axis=1).to_numpy() > 0
-        nodes = r.filter(like="gpu_nodes/").sum(axis=1).to_numpy()
-        row |= {
-            "short_of_capacity_min": int(pending.sum()),
-            "insufficient_capacity_min": int((pending & refused).sum()),
-            "fallback_min": int((r.fallback_replicas.to_numpy() > 0).sum()),
-            "node_launches": int(r.node_launches.sum()),
-            "avg_gpu_nodes": nodes.mean(),
-            "recorded_failures": r.failures.sum(),
-        }
+    r = w.recorded
+    pending = r.pending_replicas.to_numpy() > 0
+    refused = r.filter(like="insufficient_capacity/").sum(axis=1).to_numpy() > 0
+    row |= {
+        "short_of_capacity_min": int(pending.sum()),
+        "insufficient_capacity_min": int((pending & refused).sum()),
+        "fallback_min": int((r.fallback_replicas.to_numpy() > 0).sum()),
+        "node_launches": int(r.node_launches.sum()),
+        "avg_gpu_nodes": r.filter(like="gpu_nodes/").sum(axis=1).mean(),
+        "recorded_failures": r.failures.sum(),
+    }
     return [row]
 
 
