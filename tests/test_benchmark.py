@@ -2651,3 +2651,72 @@ def test_gpu_summary_gives_each_policy_against_replicas_as_recorded(tmp_path):
         md.count("| hpa_inference | 1 | 7.8% | 11.7% | 1.48 | $11,923 | 0.4 | +7.3% | 6 | 58 | 6 | 6 |") == 1
     )
     assert md.count("### Per workload") == 2
+
+
+def test_gpu_compare_json_carries_the_summary_figures(tmp_path):
+    bundle = _spike_above_capacity_bundle(tmp_path / "bundle")
+    (run,) = _simulated(tmp_path, bundle, "--per-replica-throughput", "10")
+    settings = json.loads((run / "compare.json").read_text())
+    assert settings["policies"] == ["replicas_as_recorded", "hpa_inference"]
+    recorded = (120 * _G5_XLARGE + 60 * _G4DN_XLARGE) / 120 * 8760
+    hpa = (120 * _G5_XLARGE + 81 * _G4DN_XLARGE) / 120 * 8760
+    by_policy = {
+        "replicas_as_recorded": {
+            "workloads": 1,
+            "unmet_demand_pct": 300 / 1800,
+            "unmet_demand_at_peak_pct": 300 / 1200,
+            "avg_replicas": 150 / 120,
+            "cost_per_year": recorded,
+            "idle_gpu_hours": 30 / 60,
+            "cost_vs_replicas_as_recorded": 0.0,
+            "short_of_capacity_min": 24,
+            "fallback_min": 30,
+            "recovery_p50_min": 15.0,
+            "recovery_p90_min": 19.0,
+        },
+        "hpa_inference": {
+            "workloads": 1,
+            "unmet_demand_pct": 140 / 1800,
+            "unmet_demand_at_peak_pct": 140 / 1200,
+            "avg_replicas": 178 / 120,
+            "cost_per_year": hpa,
+            "idle_gpu_hours": 23 / 60,
+            "cost_vs_replicas_as_recorded": hpa / recorded - 1,
+            "short_of_capacity_min": 6,
+            "fallback_min": 58,
+            "recovery_p50_min": 6.0,
+            "recovery_p90_min": 6.0,
+        },
+    }
+    summary = settings["summary"]
+    assert [p.pop("policy") for p in summary["policies"]] == list(by_policy)
+    assert summary["policies"] == [pytest.approx(p) for p in by_policy.values()]
+    workload = {"workload": "dev/ml/deployment/triton", "per_replica_throughput": 10.0}
+    workload["queue_ms_per_request"] = pytest.approx(18_000_000 / 108_000)
+    per_workload = [
+        workload
+        | {"policy": p, "underprovisioned_min": under}
+        | {k: pytest.approx(v) for k, v in by_policy[p].items() if k not in ("workloads", "avg_replicas")}
+        for p, under in (("replicas_as_recorded", 30), ("hpa_inference", None))
+    ]
+    assert summary["workloads"] == per_workload
+
+    report = tmp_path / "report.md"
+    _cli("report", str(run), str(run), "--out", str(report))
+    assert (
+        report.read_text().count("| hpa_inference | 1 | 7.8% | 11.7% | 1.48 | $11,923 | 0.4 | +7.3% |") == 2
+    )
+
+
+def test_cpu_compare_json_keeps_its_settings_only(tmp_path):
+    _, cpu = _extracted(tmp_path)
+    out = tmp_path / "run"
+    _cli("compare", "--data", str(cpu), "--out", str(out), "--baselines-only", "--workers", "1")
+    assert sorted(json.loads((out / "compare.json").read_text())) == [
+        "baselines_only",
+        "observe_days",
+        "scenario",
+        "source",
+        "tune_days",
+        "tuning_rule",
+    ]

@@ -136,7 +136,8 @@ The summary gives each policy's scores, and each workload's, against
 `replicas_as_recorded`: cost per year as a change from it on the same
 workloads, beside unmet demand, minutes short of capacity and on fallback,
 idle GPU-hours and recovery times. Policies are taken from the rows, so a new
-one needs no change here.
+one needs no change here. compare.json keeps the same figures, unformatted,
+under "summary".
 """
 
 from __future__ import annotations
@@ -1186,58 +1187,105 @@ def compare(
     return rows
 
 
-def _pct(v) -> str:
-    return "" if pd.isna(v) else f"{v:.1%}"
-
-
-def _whole(v, missing="") -> str:
-    return missing if pd.isna(v) else f"{v:.0f}"
+def _num(fmt: str, missing: str = ""):
+    return lambda v: missing if pd.isna(v) else fmt.format(v)
 
 
 def _vs_recorded(df: pd.DataFrame, by: list[str]) -> pd.Series:
     """Each group's cost per year against replicas_as_recorded's on the same workloads."""
     recorded = df[df.policy == "replicas_as_recorded"].set_index("workload").cost_per_year
     cost = df.assign(recorded=df.workload.map(recorded)).groupby(by, sort=False)
-    ratio = cost.cost_per_year.sum() / cost.recorded.sum(min_count=1).replace(0, np.nan) - 1
-    return ratio.map(lambda v: "" if pd.isna(v) else f"{v:+.1%}")
+    return cost.cost_per_year.sum() / cost.recorded.sum(min_count=1).replace(0, np.nan) - 1
+
+
+def _figures(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The summary's figures, per policy and per workload and policy."""
+    g = df.groupby("policy", sort=False)
+    policies = pd.DataFrame(
+        {
+            "workloads": g.workload.nunique(),
+            "unmet_demand_pct": g.unmet_demand_pct.mean(),
+            "unmet_demand_at_peak_pct": g.unmet_demand_at_peak_pct.mean(),
+            "avg_replicas": g.avg_replicas.mean(),
+            "cost_per_year": g.cost_per_year.sum(),
+            "idle_gpu_hours": g.idle_gpu_hours.sum(min_count=1),
+            "cost_vs_replicas_as_recorded": _vs_recorded(df, ["policy"]),
+            "short_of_capacity_min": g.short_of_capacity_min.sum(),
+            "fallback_min": g.fallback_min.sum(),
+            "recovery_p50_min": g.recovery_p50_min.median(),
+            "recovery_p90_min": g.recovery_p90_min.median(),
+        }
+    ).reset_index()
+    per = df[
+        [
+            "workload",
+            "policy",
+            "unmet_demand_pct",
+            "unmet_demand_at_peak_pct",
+            "underprovisioned_min",
+            "per_replica_throughput",
+            "queue_ms_per_request",
+            "short_of_capacity_min",
+            "fallback_min",
+            "idle_gpu_hours",
+            "cost_per_year",
+        ]
+    ].reset_index(drop=True)
+    per["cost_vs_replicas_as_recorded"] = (
+        _vs_recorded(df, ["workload", "policy"])
+        .reindex(pd.MultiIndex.from_frame(df[["workload", "policy"]]))
+        .to_numpy()
+    )
+    per[["recovery_p50_min", "recovery_p90_min"]] = df[["recovery_p50_min", "recovery_p90_min"]].to_numpy()
+    return policies, per
+
+
+def figures(df: pd.DataFrame) -> dict:
+    """The summary's figures as compare.json keeps them, unformatted."""
+
+    def records(t: pd.DataFrame) -> list[dict]:
+        return [{k: None if pd.isna(v) else v for k, v in r.items()} for r in t.to_dict("records")]
+
+    policies, per = _figures(df)
+    return {"policies": records(policies), "workloads": records(per)}
 
 
 def compare_summary(df: pd.DataFrame, skipped: list, args) -> str:
-    g = df.groupby("policy", sort=False)
+    policies, per = _figures(df)
+    pct, whole, recovery = _num("{:.1%}"), _num("{:.0f}"), _num("{:.0f}", "none")
     summary = pd.DataFrame(
         {
-            "workloads": g.workload.nunique(),
-            "unmet demand": g.unmet_demand_pct.mean().map("{:.1%}".format),
-            "unmet demand at peak": g.unmet_demand_at_peak_pct.mean().map("{:.1%}".format),
-            "avg replicas": g.avg_replicas.mean().map("{:.2f}".format),
+            "policy": policies.policy,
+            "workloads": policies.workloads,
+            "unmet demand": policies.unmet_demand_pct.map(pct),
+            "unmet demand at peak": policies.unmet_demand_at_peak_pct.map(pct),
+            "avg replicas": policies.avg_replicas.map("{:.2f}".format),
+            "cost per year": policies.cost_per_year.map("${:,.0f}".format),
+            "idle GPU-hours": policies.idle_gpu_hours.map("{:,.1f}".format),
+            "cost vs replicas_as_recorded": policies.cost_vs_replicas_as_recorded.map(_num("{:+.1%}")),
+            "short of capacity min": policies.short_of_capacity_min.map(whole),
+            "fallback min": policies.fallback_min.map(whole),
+            "recovery p50 min": policies.recovery_p50_min.map(recovery),
+            "recovery p90 min": policies.recovery_p90_min.map(recovery),
         }
     )
-    summary["cost per year"] = g.cost_per_year.sum().map("${:,.0f}".format)
-    summary["idle GPU-hours"] = g.idle_gpu_hours.sum(min_count=1).map("{:,.1f}".format)
-    summary["cost vs replicas_as_recorded"] = _vs_recorded(df, ["policy"])
-    summary["short of capacity min"] = g.short_of_capacity_min.sum().map(_whole)
-    summary["fallback min"] = g.fallback_min.sum().map(_whole)
-    for p in ("p50", "p90"):
-        summary[f"recovery {p} min"] = g[f"recovery_{p}_min"].median().map(lambda v: _whole(v, "none"))
-    text = f"# Benchmark: {workloads.describe(args.data)}, GPU\n\n" + md_table(summary.reset_index())
+    text = f"# Benchmark: {workloads.describe(args.data)}, GPU\n\n" + md_table(summary)
     per = pd.DataFrame(
         {
-            "workload": df.workload,
-            "policy": df.policy,
-            "unmet demand": df.unmet_demand_pct.map(_pct),
-            "unmet demand at peak": df.unmet_demand_at_peak_pct.map(_pct),
-            "underprovisioned min": df.underprovisioned_min.map(_whole),
-            "per-replica throughput": df.per_replica_throughput.map("{:.1f}".format),
-            "queue ms per request": df.queue_ms_per_request.map(lambda v: "" if pd.isna(v) else f"{v:.1f}"),
-            "short of capacity min": df.short_of_capacity_min.map(_whole),
-            "fallback min": df.fallback_min.map(_whole),
-            "idle GPU-hours": df.idle_gpu_hours.map(lambda v: "" if pd.isna(v) else f"{v:,.1f}"),
-            "cost per year": df.cost_per_year.map("${:,.0f}".format),
-            "cost vs replicas_as_recorded": _vs_recorded(df, ["workload", "policy"])
-            .reindex(pd.MultiIndex.from_frame(df[["workload", "policy"]]))
-            .to_numpy(),
-            "recovery p50 min": df.recovery_p50_min.map(lambda v: _whole(v, "none")),
-            "recovery p90 min": df.recovery_p90_min.map(lambda v: _whole(v, "none")),
+            "workload": per.workload,
+            "policy": per.policy,
+            "unmet demand": per.unmet_demand_pct.map(pct),
+            "unmet demand at peak": per.unmet_demand_at_peak_pct.map(pct),
+            "underprovisioned min": per.underprovisioned_min.map(whole),
+            "per-replica throughput": per.per_replica_throughput.map("{:.1f}".format),
+            "queue ms per request": per.queue_ms_per_request.map(_num("{:.1f}")),
+            "short of capacity min": per.short_of_capacity_min.map(whole),
+            "fallback min": per.fallback_min.map(whole),
+            "idle GPU-hours": per.idle_gpu_hours.map(_num("{:,.1f}")),
+            "cost per year": per.cost_per_year.map("${:,.0f}".format),
+            "cost vs replicas_as_recorded": per.cost_vs_replicas_as_recorded.map(_num("{:+.1%}")),
+            "recovery p50 min": per.recovery_p50_min.map(recovery),
+            "recovery p90 min": per.recovery_p90_min.map(recovery),
         }
     )
     text += "\n## Per workload\n\n" + md_table(per)
@@ -1368,6 +1416,7 @@ TYPE = WorkloadType(
     unloadable="no Triton samples",
     comparisons={"compare": compare},
     summaries={"compare": compare_summary},
+    figures={"compare": figures},
     add_commands=add_commands,
     add_arguments=add_arguments,
     options=options,
