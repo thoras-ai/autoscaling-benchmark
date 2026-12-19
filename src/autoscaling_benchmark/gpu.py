@@ -51,8 +51,9 @@ Passes are missing only between the first and last recorded.
 The usage file also keeps what the cluster ran, per minute:
 `recorded_ready_replicas` (pods from Ready=True until Ready turns False or
 deletion starts) and `recorded_pending_replicas` (from creation until
-PodScheduled=True). A pod without a `created` row was running before the
-export, and ready from its start unless its first Ready row turns it ready.
+PodScheduled=True or deletion). A pod without a `created` row was running
+before the export, and ready from its start unless its first Ready row turns
+it ready.
 
 Skipped, with the reason in the skipped file: a workload with no Triton
 samples (served by something else), with no `request/nvidia.com/gpu`, with
@@ -335,6 +336,9 @@ def _replicas(pods: pd.DataFrame, grid: pd.DatetimeIndex, on_fallback=None) -> p
                 add(ready, ready_since, at)
                 add_fallback(uid, ready_since, at)
                 ready_since = None
+            if r.transition in ("deleting", "deleted") and pending_since is not None:
+                add(pending, pending_since, at)
+                pending_since = None
         if ready_since is not None:
             add(ready, ready_since, None)
             add_fallback(uid, ready_since, None)

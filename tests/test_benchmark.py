@@ -1288,6 +1288,16 @@ def test_extract_gpu_collector_keeps_the_inference_rate_and_replicas_per_minute(
     assert embed.recorded_ready_replicas.tolist() == [1] * 120
 
 
+def test_a_pod_deleted_before_it_was_scheduled_is_pending_until_its_deletion(tmp_path):
+    transitions = _pod("a-0", "StatefulSet/a", created=0, scheduled=0, ready=[(0, "True")])
+    transitions += _pod("a-1", "StatefulSet/a", created=10, deleting=20)
+    _, usage = _extract_gpu(
+        tmp_path, _gpu_bundle(tmp_path / "bundle", transitions, _triton("a-0", [4] * 24, start=0))
+    )
+    u = pd.read_parquet(usage)
+    assert u.recorded_pending_replicas.tolist() == [0] * 10 + [1] * 10 + [0] * 100
+
+
 def _running_before_export_bundle(path):
     """A statefulset pod created before the export's range, so it has no
     created row: it turns unready in minutes 40 to 44 and is deleted at 100."""
