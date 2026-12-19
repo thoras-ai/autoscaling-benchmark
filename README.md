@@ -20,6 +20,7 @@ B="uv run python -m autoscaling_benchmark"
 $B extract-alibaba     --trace-dir ~/alibaba-trace-v2018 --out data/alibaba-2018 --apps 40
 $B extract-google-2019 --trace-dir traces/google-2019 --out data/google-2019   # see traces/google-2019
 $B extract-savings-preview --file savings-preview.otlp.json --out data/my-cluster  # see Your own cluster
+$B extract-gpu-collector --bundle diagnostics/ --cluster my-cluster --out data/my-gpu-cluster  # GPU inference
 
 # 2. Thoras forecasts from the dataset
 $B unpack-forecasts DATASET/forecasts/alibaba-2018/growth.parquet --out DIR
@@ -32,11 +33,16 @@ $B matched    --data SOURCE --out DIR
 
 # baselines only, no forecasts needed
 $B compare --data SOURCE --out DIR --scenario growth --tune-days 3 --baselines-only
+
+# 4. one report over CPU and GPU runs, a section per run
+$B report CPU_DIR GPU_DIR --out report.md
 ```
 
 Use a separate `--out` per scenario. Each command writes `DIR/<command>.csv`
 (one row per workload, cloud and policy), `DIR/<command>.md` (summary),
-`DIR/<command>_skipped.csv` and `DIR/<command>.json` (its settings).
+`DIR/<command>_skipped.csv` and `DIR/<command>.json` (its settings). `report`
+takes two or more `compare` directories and writes each run's summary under a
+heading of its workload type and source, never adding runs together.
 
 Tests: `uv run pytest`.
 
@@ -70,7 +76,9 @@ dataset card states the schedule the published ones were made with.
 | Module | Role |
 |---|---|
 | `__main__.py` | Command line |
-| `workloads.py` | `Workload` and loading an extract |
+| `harness.py` | Workload types and the per-workload runner they share |
+| `cpu.py` | The CPU and memory workload type: its extract commands and summaries |
+| `workloads.py` | `Workload`, loading an extract, and the workload type a source records |
 | `alibaba.py` | Extracting the Alibaba 2018, Alibaba 2022 and Google 2019 data into one format |
 | `scenarios.py` | Load scenarios applied to every policy |
 | `forecasts.py` | Stored Thoras forecasts |
@@ -244,6 +252,63 @@ limit itself.
 | AWS: EC2 m5.xlarge on-demand, us-east-1 ($0.192/h for 4 vCPU, 16 GiB, split in N2's CPU:memory price ratio) | $0.031247 | $0.004188 |
 | GCP: Compute Engine N2 on-demand, us-central1 | $0.031611 | $0.004237 |
 | GKE Autopilot general-purpose pods, us-central1 | $0.0445 | $0.0049225 |
+
+GPU workloads are costed per GPU node: billed node-hours (Launched until the
+NodeClaim is deleted) at the instance type's EC2 on-demand price in us-east-1,
+from `src/autoscaling_benchmark/gpu_prices.json` (g4dn, g5, g6, g6e, p3, p4d
+and p5, as the Thoras product prices nodes). Spot and reserved nodes are
+priced on-demand and counted. `compare --gpu-prices FILE` replaces the prices
+of the instance types it lists, by cloud, in the same layout:
+`{"aws": {"types": {"g5.xlarge": 1.006}}}`. A workload on an unpriced instance
+type is skipped.
+
+On GPU sources `compare` also scores `hpa_inference`, which replays an
+HPA/KEDA-style scaler on inference rate on a GPU fleet simulated minute by
+minute from the recording: nodes from the highest-weight pool that fits,
+lead times and pod start times drawn from the recorded ones (`--seed`),
+capacity errors replayed per pool in the minutes the cluster recorded them,
+with fallback to the next pool by weight, and empty nodes removed after the
+recorded node scale-down delay (`--node-scale-down-delay-min` to override).
+Its nodes per minute go to `DIR/nodes/`, and both policies are scored the
+same way. `--per-replica-throughput` and `--per-replica-throughput-file`
+(CSV `workload,per_replica_throughput`) replace the estimate; the `--hpa-*`
+options set the scaler, and `--policies` picks the policies scored.
+
+`thoras` models Thoras horizontal autoscaling (`spec.horizontal` of the
+AIScaleTarget) as the operator applies it, over an HPA set by the `--hpa-*`
+options, on the same simulated fleet. It needs demand forecasts: `forecast`
+on a GPU source stores one set per mode and horizon, so `--horizon-min
+15,30,60` stores three, and `compare` reads the ones `--thoras-forecast-blocks`
+and `--thoras-mode` name. A suggestion, ceil(forecast peak x (1 +
+`--thoras-forecast-buffer-percentage`) / the HPA's target per replica), is
+made every `--thoras-forecast-interval` and applies a resolution later. Thoras
+only scales up; the HPA's own changes are raised to the suggestion. Both are
+bounded by `--thoras-min-replicas`, `--thoras-max-replicas` and
+`--thoras-multiple-of`, and a suggestion moves the replicas only when the
+change passes `--thoras-scale-up-percent` or `--thoras-scale-down-percent`
+(the mode's defaults when neither is given). By default `thoras` is scored
+when `DIR/forecasts/` holds forecasts; asking for it without them is refused
+unless `--baselines-only`.
+
+With `--tune-days N`, a GPU source is scored on the days after N, the
+per-replica throughput is estimated from the observed days, and Thoras is
+tuned per workload on them by replay, at the same profiles as CPU. A
+profile's limit is the share of demand left unmet over the observed minutes:
+0.1% (`thoras_reliability`), 0.5% (`thoras_balanced`) or 2% (`thoras_savings`).
+Each candidate is simulated to the cutoff on the same fleet; the cheapest
+within the limit wins, or with none, the cheapest of those that leave the
+least unmet. Candidates are each stored `forecast_blocks` at or above the
+recorded time to serving capacity (NodeClaim created to its first pod
+Ready) with each `forecast_interval` the forecasts allow up to it,
+`forecast_buffer_percentage` 0-50%, `minReplicas` at the HPA's and at the
+median and most replicas ready, and the HPA target per replica at 50-100% of
+the per-replica throughput. As the operator does, a tuned `minReplicas`
+applies once Thoras or the HPA first changes the replicas. `scaling_behavior.scale_down` is not one, as
+Thoras never scales down. The picks are columns of `compare.csv`, and
+`DIR/tuning/<workload>.json` holds each profile's settings at the
+AIScaleTarget's `spec.horizontal` paths, the HPA target apart, with the
+forecaster and its version. The summary's savings estimate is each profile's
+cost per year against `replicas_as_recorded`, beside its unmet demand at peak.
 
 ## Equal-cost and equal-size comparisons
 

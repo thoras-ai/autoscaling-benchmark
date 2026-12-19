@@ -1,13 +1,15 @@
 """
 Thoras forecasts per workload, stored under <out>/forecasts/ as one Parquet
 file per workload and mode, with a JSON sidecar recording the usage and
-settings they were made from.
+settings they were made from. A workload type that stores them per
+`forecast_blocks` (GPU) keeps one file per workload, mode and horizon,
+<name>.<mode>.<horizon>m.parquet.
 
 Each file has one row per forecast and metric:
 
-    metric      "cpu" or "memory"
+    metric      one of the workload type's metrics: "cpu" or "memory" for CPU
     timestamp   the minute whose reading the forecast was made from
-    prediction  forecast peak usage over the horizon (cores or bytes, per pod)
+    prediction  forecast peak usage over the horizon (for CPU: cores or bytes, per pod)
     buffered    the request Thoras would set from it
     actual      observed peak usage over the horizon
 
@@ -36,7 +38,7 @@ import pandas as pd
 from .workloads import Workload
 
 MODES = ("balanced", "assurance_optimized")
-METRICS = ("cpu", "memory")
+METRICS = ("cpu", "memory")  # the CPU workload type's
 COLUMNS = ("timestamp", "prediction", "buffered", "actual")
 
 
@@ -45,8 +47,10 @@ class Forecast:
     predictions: pd.DataFrame  # COLUMNS
 
 
-def cache_path(out: Path, name: str, mode: str) -> Path:
-    return Path(out) / "forecasts" / f"{name.replace('/', '__')}.{mode}.parquet"
+def cache_path(out: Path, name: str, mode: str, blocks: int | None = None) -> Path:
+    """The forecasts of a workload and mode, and with `blocks`, of that horizon in minutes."""
+    horizon = "" if blocks is None else f".{blocks}m"
+    return Path(out) / "forecasts" / f"{name.replace('/', '__')}.{mode}{horizon}.parquet"
 
 
 def fingerprint(w: Workload) -> str:
@@ -75,9 +79,9 @@ def same_usage(a: str | None, b: str | None, rtol: float = 1e-9) -> bool:
     )
 
 
-def check(out: Path, w: Workload, mode: str, **settings) -> None:
+def check(out: Path, w: Workload, mode: str, blocks: int | None = None, **settings) -> None:
     """Raise if the stored forecast was made from other usage or settings."""
-    meta = cache_path(out, w.name, mode).with_suffix(".json")
+    meta = cache_path(out, w.name, mode, blocks).with_suffix(".json")
     if not meta.exists():  # nothing recorded: reusable only by a run without a version
         if settings.get("forecaster_version") is not None:
             raise ValueError(
@@ -98,10 +102,12 @@ def check(out: Path, w: Workload, mode: str, **settings) -> None:
         )
 
 
-def cached(out: Path, name: str, mode: str) -> dict | None:
+def cached(
+    out: Path, name: str, mode: str, metrics: tuple[str, ...] = METRICS, blocks: int | None = None
+) -> dict | None:
     """Forecasts per metric (None for a metric with too little data), or None
     when this workload and mode were never forecast."""
-    path = cache_path(out, name, mode)
+    path = cache_path(out, name, mode, blocks)
     if not path.exists():
         return None
     df = pd.read_parquet(path)
@@ -109,17 +115,17 @@ def cached(out: Path, name: str, mode: str) -> dict | None:
         df["actual"] = float("nan")
     return {
         m: Forecast(g[list(COLUMNS)].reset_index(drop=True)) if len(g) else None
-        for m in METRICS
+        for m in metrics
         for g in [df[df.metric == m]]
     }
 
 
-def write(out: Path, w: Workload, mode: str, result: dict, **settings) -> None:
+def write(out: Path, w: Workload, mode: str, result: dict, blocks: int | None = None, **settings) -> None:
     frames = [fc.predictions[list(COLUMNS)].assign(metric=m) for m, fc in result.items() if fc is not None]
     df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["metric", *COLUMNS])
     df = df[["metric", *COLUMNS]]
     df["timestamp"] = pd.to_datetime(df["timestamp"])
-    path = cache_path(out, w.name, mode)
+    path = cache_path(out, w.name, mode, blocks)
     path.parent.mkdir(parents=True, exist_ok=True)
     # The sidecar goes first: a forecast is reused only once its Parquet exists, so an
     # interrupted write never leaves forecasts without the settings they were made with.
@@ -187,23 +193,29 @@ def compute(
     horizon_min: int = 15,
     every_min: int = 15,
     version: str | None = None,
+    metrics: tuple[str, ...] = METRICS,
+    per_blocks: bool = False,
 ) -> dict:
-    """Forecast both metrics, store them, and return them. Reuses stored ones,
+    """Forecast each of `metrics`, store them, and return them. Reuses stored ones,
     and refuses ones recorded with another forecaster version (a forecast
     stored without one counts as version None). `version` defaults to the
-    forecaster module's `VERSION`."""
+    forecaster module's `VERSION`. With `per_blocks`, they are stored per
+    horizon, and the forecaster is recorded beside them."""
     settings = {"schedule": schedule, "horizon_min": horizon_min, "every_min": every_min}
     settings["forecaster_version"] = forecaster_version(forecaster, version)
-    hit = cached(out, w.name, mode)
+    blocks = horizon_min if per_blocks else None
+    hit = cached(out, w.name, mode, metrics, blocks)
     if hit is not None:
-        check(out, w, mode, **settings)
+        check(out, w, mode, blocks, **settings)
         return hit
     fn = load_forecaster(forecaster)
     result = {}
-    for m in METRICS:
+    for m in metrics:
         pred = fn(w.series(m), m, mode, schedule=schedule, horizon_min=horizon_min, every_min=every_min)
         result[m] = None if pred is None else Forecast(pred.reset_index(drop=True))
-    write(out, w, mode, result, **settings)
+    if per_blocks:
+        settings["forecaster"] = forecaster
+    write(out, w, mode, result, blocks, **settings)
     return result
 
 
@@ -220,10 +232,20 @@ def fill_actual(pred: pd.DataFrame, series: pd.DataFrame, horizon_min: int = 15)
     return pred.assign(actual=actual)
 
 
-def settings(out: Path, name: str, mode: str) -> dict:
-    meta = cache_path(out, name, mode).with_suffix(".json")
+def stored_blocks(out: Path, name: str, mode: str) -> list[int]:
+    """The horizons, in minutes, of a workload's forecasts stored per forecast_blocks in `mode`."""
+    stem = f"{name.replace('/', '__')}.{mode}."
+    found = (
+        p.name[len(stem) :].removesuffix("m.parquet")
+        for p in (Path(out) / "forecasts").glob(f"{stem}*m.parquet")
+    )
+    return sorted(int(b) for b in found if b.isdigit())
+
+
+def settings(out: Path, name: str, mode: str, blocks: int | None = None) -> dict:
+    meta = cache_path(out, name, mode, blocks).with_suffix(".json")
     return json.loads(meta.read_text()) if meta.exists() else {}
 
 
-def complete(fc: dict | None) -> bool:
-    return fc is not None and all(fc.get(m) is not None for m in METRICS)
+def complete(fc: dict | None, metrics: tuple[str, ...] = METRICS) -> bool:
+    return fc is not None and all(fc.get(m) is not None for m in metrics)
