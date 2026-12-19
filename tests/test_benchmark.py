@@ -1308,6 +1308,18 @@ def test_a_pod_deleted_without_a_deleting_row_stops_being_ready(tmp_path):
     assert pd.read_parquet(usage).recorded_ready_replicas.tolist() == [2] * 31 + [1] * 89
 
 
+def test_extract_gpu_collector_reads_timestamps_with_and_without_fractional_seconds(tmp_path):
+    transitions = _pod("a-0", "StatefulSet/a", created=0, scheduled=0, ready=[(0, "True")])
+    gone = _pod("a-1", "StatefulSet/a", created=0, scheduled=0, ready=[(0, "True")], deleting=30)
+    gone = [r for r in gone if r["transition"] != "deleting"]
+    gone[-1]["transitioned_at"] = (
+        pd.Timestamp(gone[-1]["transitioned_at"]) + pd.Timedelta(0.25, "s")
+    ).isoformat()
+    bundle = _gpu_bundle(tmp_path / "bundle", transitions + gone, _triton("a-0", [4] * 24, start=0))
+    _, usage = _extract_gpu(tmp_path, bundle)
+    assert pd.read_parquet(usage).recorded_ready_replicas.tolist() == [2] * 32 + [1] * 88
+
+
 def _running_before_export_bundle(path):
     """A statefulset pod created before the export's range, so it has no
     created row: it turns unready in minutes 40 to 44 and is deleted at 100."""

@@ -290,7 +290,7 @@ def _gaps(runs: pd.DataFrame, every_min: float) -> pd.DatetimeIndex:
         return gaps
     every = pd.Timedelta(round(every_min), "min")
     runs = runs[runs.source.isin(["triton", "storage"])]
-    runs = runs.assign(tick=pd.to_datetime(runs.started_at, utc=True).dt.floor(every))
+    runs = runs.assign(tick=pd.to_datetime(runs.started_at, utc=True, format="ISO8601").dt.floor(every))
     paused = runs.detail.str.startswith("paused:")
     sampled = set(runs.tick[(runs.source == "triton") & (runs.error == "") & ~paused])
     over_cap = set(runs.tick[paused])
@@ -418,10 +418,16 @@ def _nodepools(rows: pd.DataFrame) -> pd.DataFrame:
     if rows.empty:
         return pd.DataFrame(columns=columns)
     gens = []
-    for _, g in rows.assign(first_seen_at=lambda d: pd.to_datetime(d.first_seen_at)).groupby("object_uid"):
+    for _, g in rows.assign(
+        first_seen_at=lambda d: pd.to_datetime(d.first_seen_at, format="ISO8601")
+    ).groupby("object_uid"):
         g = g.sort_values("generation")
         for i, r in enumerate(g.itertuples()):
-            until = g.first_seen_at.iloc[i + 1] if i + 1 < len(g) else pd.to_datetime(r.deleted_at)
+            until = (
+                g.first_seen_at.iloc[i + 1]
+                if i + 1 < len(g)
+                else pd.to_datetime(r.deleted_at, format="ISO8601")
+            )
             types = next(
                 (
                     q["values"]
@@ -691,18 +697,18 @@ def extract(
     if why := _refusal(bundle):
         raise SystemExit(f"{bundle.path}: {why}")
     transitions = _rows(bundle, "gpu_object_transitions").assign(
-        transitioned_at=lambda d: pd.to_datetime(d.transitioned_at)
+        transitioned_at=lambda d: pd.to_datetime(d.transitioned_at, format="ISO8601")
     )
     pods = transitions[transitions.object_kind == "Pod"]
     samples = _rows(bundle, "gpu_triton_samples")
     if samples.empty:
         samples = pd.DataFrame(columns=[*SERIES, "time", *COUNTERS.values()])
-    samples = samples.assign(time=lambda d: pd.to_datetime(d.time))
+    samples = samples.assign(time=lambda d: pd.to_datetime(d.time, format="ISO8601"))
     events = _rows(bundle, "gpu_k8s_events")
     if not events.empty:
         events = events.assign(
-            first_seen_at=pd.to_datetime(events.first_seen_at),
-            last_seen_at=pd.to_datetime(events.last_seen_at),
+            first_seen_at=pd.to_datetime(events.first_seen_at, format="ISO8601"),
+            last_seen_at=pd.to_datetime(events.last_seen_at, format="ISO8601"),
         )
     claims = _nodeclaims(transitions)
     pools = _nodepools(_rows(bundle, "gpu_nodepools"))
