@@ -1320,6 +1320,15 @@ def test_extract_gpu_collector_reads_timestamps_with_and_without_fractional_seco
     assert pd.read_parquet(usage).recorded_ready_replicas.tolist() == [2] * 32 + [1] * 88
 
 
+@pytest.mark.parametrize("every", [0.5, 1.5])
+def test_extract_gpu_collector_refuses_triton_samples_off_the_minute(tmp_path, every):
+    transitions = _pod("a-0", "StatefulSet/a", created=0, scheduled=0, ready=[(0, "True")])
+    bundle = _gpu_bundle(tmp_path / "bundle", transitions, _triton("a-0", [4] * 60, start=0, every=every))
+    with pytest.raises(SystemExit, match="not on whole minutes"):
+        _extract_gpu(tmp_path, bundle)
+    assert not (tmp_path / "data").exists()
+
+
 def _running_before_export_bundle(path):
     """A statefulset pod created before the export's range, so it has no
     created row: it turns unready in minutes 40 to 44 and is deleted at 100."""

@@ -19,7 +19,9 @@ collection off), with gpu/error.txt (the GPU database unreadable), with a
 gpu/ file the manifest marks as failed, or exported without include-metrics
 over more than an hour, which leaves DCGM and Triton samples for the last
 hour only. The last is read from the manifest's options, not from the span of
-the samples, so a quiet cluster is not refused.
+the samples, so a quiet cluster is not refused. It also refuses Triton samples
+not stamped on whole minutes, as a collection interval that isn't whole
+minutes leaves them.
 
 A workload is the controller of a GPU pod, the `owner` attribute ("Kind/Name")
 on each of the pod's rows in gpu_object_transitions. It is read from any row,
@@ -704,6 +706,11 @@ def extract(
     if samples.empty:
         samples = pd.DataFrame(columns=[*SERIES, "time", *COUNTERS.values()])
     samples = samples.assign(time=lambda d: pd.to_datetime(d.time, format="ISO8601"))
+    if not samples.time.eq(samples.time.dt.floor("1min")).all():
+        raise SystemExit(
+            f"{bundle.path}: Triton samples are not on whole minutes; "
+            "collect at an interval of whole minutes to extract them"
+        )
     events = _rows(bundle, "gpu_k8s_events")
     if not events.empty:
         events = events.assign(
