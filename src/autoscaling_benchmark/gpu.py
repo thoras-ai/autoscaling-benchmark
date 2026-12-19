@@ -63,7 +63,7 @@ under `--min-days` of samples (default one), or with over 5% of its window in ga
 pod with Triton samples but no transition rows in the export's range, whose
 owner is then unknown.
 
-GPU nodes follow GPU-DEV.md's stages, Scaled → Launched → Registered →
+GPU nodes go through the stages Scaled → Launched → Registered →
 Initialized → Serving: Launched, Registered and Initialized are the
 NodeClaim's conditions turning True (its Ready where Initialized is missing),
 and Serving is the first GPU pod on its node turning Ready. A node is billed
